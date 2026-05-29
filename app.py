@@ -22,7 +22,7 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_320.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_318.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "endereco.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
@@ -207,7 +207,7 @@ def order_nearest_neighbor(clientes, start):
         current = (nearest['latitude'], nearest['longitude'])
     return ordered
 
-# ── Carga de dados ─────────────────────────────────────────────────────
+# ── Carga de dados
 @st.cache_data
 def _load_pernoites_raw():
     if not os.path.exists(ARQUIVO_PERNOITES):

@@ -25,7 +25,7 @@ st.set_page_config(
 _DIR = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_318.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
-ARQUIVO_VENDEDORES        = os.path.join(_DIR, "endereco.xlsx")
+ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
 ARQUIVO_PERNOITES         = os.path.join(_DIR, "pernoites.xlsx")
 COLUNA_ROTA               = "Rota"
@@ -303,15 +303,20 @@ def load_vendedores():
         return pd.DataFrame()
     try:
         df = pd.read_excel(ARQUIVO_VENDEDORES, engine='openpyxl')
-        col_lat  = detectar_coluna(df, ['latitude','Latitude','lat'])
-        col_lon  = detectar_coluna(df, ['longitude','Longitude','lon','lng'])
-        col_rota = detectar_coluna(df, ['rota','Rota','ROTA'])
-        if not col_lat or not col_lon:
+        col_rota  = detectar_coluna(df, ['rota','Rota','ROTA'])
+        col_vend  = detectar_coluna(df, ['vendedor','Vendedor','VENDEDOR','nome','Nome'])
+        if not col_rota or not col_vend:
             return pd.DataFrame()
-        df = df.rename(columns={col_lat:'latitude', col_lon:'longitude'})
-        if col_rota:
-            df = df.rename(columns={col_rota:'Rota'})
-        return df[df['latitude'].notna() & df['longitude'].notna()].copy()
+        df = df.rename(columns={col_rota: 'Rota', col_vend: 'Vendedor'})
+        df['Rota'] = pd.to_numeric(df['Rota'], errors='coerce')
+        # Manter colunas de coordenadas caso existam (uso opcional no vendor_home)
+        col_lat = detectar_coluna(df, ['latitude','Latitude','lat'])
+        col_lon = detectar_coluna(df, ['longitude','Longitude','lon','lng'])
+        if col_lat:
+            df = df.rename(columns={col_lat: 'latitude'})
+        if col_lon:
+            df = df.rename(columns={col_lon: 'longitude'})
+        return df[df['Rota'].notna()].copy()
     except:
         return pd.DataFrame()
 
@@ -588,17 +593,19 @@ def _montar_tabela_display(df_resultado):
     tot_tt  = df_tab['Total'].sum()
     tot_fat = df_tab['Faturamento'].sum()
 
-    df_tab['KM']          = df_tab['KM'].apply(lambda x: f"{x:.1f}")
-    df_tab['Atend.']      = df_tab['Atend.'].apply(minutos_para_hhmm)
-    df_tab['Desloc.']     = df_tab['Desloc.'].apply(minutos_para_hhmm)
-    df_tab['Total']       = df_tab['Total'].apply(minutos_para_hhmm)
-    df_tab['Faturamento'] = df_tab['Faturamento'].apply(formatar_moeda)
+    df_tab['KM']      = df_tab['KM'].apply(lambda x: f"{x:.1f}")
+    df_tab['Atend.']  = df_tab['Atend.'].apply(minutos_para_hhmm)
+    df_tab['Desloc.'] = df_tab['Desloc.'].apply(minutos_para_hhmm)
+    df_tab['Total']   = df_tab['Total'].apply(minutos_para_hhmm)
+
+    # Remove Faturamento da tabela — exibido apenas no card/header
+    df_tab = df_tab.drop(columns=['Faturamento'])
 
     total_row = {
         'Dia':'TOTAL','Início':'—','Término':'—',
         'Clientes': tot_cli, 'KM': f"{tot_km:.1f}",
         'Atend.': minutos_para_hhmm(tot_at), 'Desloc.': minutos_para_hhmm(tot_dl),
-        'Total': minutos_para_hhmm(tot_tt), 'Faturamento': formatar_moeda(tot_fat)
+        'Total': minutos_para_hhmm(tot_tt),
     }
     df_tab = pd.concat([df_tab, pd.DataFrame([total_row])], ignore_index=True)
     return df_tab, tot_cli, tot_km, tot_at, tot_dl, tot_tt, tot_fat
@@ -613,7 +620,8 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
     med_km_otim = sum(r['total_km_otim']     for r in dados_rotas) / n if n else 0
     med_km_pred = sum(r['total_km_pred']     for r in dados_rotas) / n if n else 0
     med_tmp     = sum(r['total_tempo_otim']  for r in dados_rotas) / n if n else 0
-    med_fat     = sum(r.get('fat_rota',0)    for r in dados_rotas) / n if n else 0
+    # Fat. médio = Soma faturamento das rotas analisadas / Número de rotas analisadas
+    med_fat     = sum(r.get('fat_rota',0) for r in dados_rotas) / n if n else 0
 
     total_km_otim_g = sum(r['total_km_otim']    for r in dados_rotas)
     total_km_pred_g = sum(r['total_km_pred']    for r in dados_rotas)
@@ -648,7 +656,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
                     f"<td>{row.get('Início','')}</td><td>{row.get('Término','')}</td>"
                     f"<td>{row['Clientes']}</td><td>{row['KM']}</td>"
                     f"<td>{row['Atend.']}</td><td>{row['Desloc.']}</td>"
-                    f"<td>{row['Total']}</td><td>{row['Faturamento']}</td></tr>"
+                    f"<td>{row['Total']}</td></tr>"
                 )
             return out
 
@@ -660,8 +668,8 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
 
         rows_p1 += f"""
         <div class="rota-sec">
-          <div class="rota-hdr">Rota {rota['numero']}
-            <span class="rota-meta">{rota['vendedor']} · {formatar_moeda(rota.get('fat_rota',0))}</span>
+          <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
+            <span class="rota-meta">{formatar_moeda(rota.get('fat_rota',0))}</span>
           </div>
           <div class="rota-body">
             <div class="kpis">
@@ -673,25 +681,21 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
               <div class="kpi"><div class="v">{formatar_moeda(rota.get('fat_rota',0))}</div><div class="l">Faturamento</div></div>
             </div>
             <h4 style="color:#3498db;margin:12px 0 6px">🔵 Cenário Otimizado </h4>
-            <div class="layout">
-              {mapa_html_otim}
-              <div class="tbl-wrap"><table>
-                <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
-                  <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th><th>Fat.</th>
-                </tr></thead>
-                <tbody>{_linhas_tab(rota['tabela_otim'])}</tbody>
-              </table></div>
-            </div>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
+                <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th>
+              </tr></thead>
+              <tbody>{_linhas_tab(rota['tabela_otim'])}</tbody>
+            </table></div>
+            {f'<details class="mapa-details"><summary>🗺️ Ver mapa — Cenário Otimizado</summary>{mapa_html_otim}</details>' if mapa_html_otim else ''}
             <h4 style="color:#f39c12;margin:14px 0 6px">🟡 Cenário Atual </h4>
-            <div class="layout">
-              {mapa_html_pred}
-              <div class="tbl-wrap"><table>
-                <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
-                  <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th><th>Fat.</th>
-                </tr></thead>
-                <tbody>{_linhas_tab(rota['tabela_pred'])}</tbody>
-              </table></div>
-            </div>
+            <div class="tbl-wrap"><table>
+              <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
+                <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th>
+              </tr></thead>
+              <tbody>{_linhas_tab(rota['tabela_pred'])}</tbody>
+            </table></div>
+            {f'<details class="mapa-details"><summary>🗺️ Ver mapa — Cenário Atual</summary>{mapa_html_pred}</details>' if mapa_html_pred else ''}
             <div class="leg">{legenda_html}
               <span class="ldot">🟢 Início &nbsp;🔴 Término</span>
             </div>
@@ -719,7 +723,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         <div class="bar-group">
           <div class="bar-label">{label}</div>
           <div class="bar-row">
-            <span class="bar-tag pred">Pré-def.</span>
+            <span class="bar-tag pred">Atual</span>
             <div class="bar-track"><div class="bar-fill pred-fill" style="width:{pct_p:.1f}%"></div></div>
             <span class="bar-val">{lp}</span>
           </div>
@@ -835,6 +839,21 @@ tr:hover td{{background:#1a2030}}
 @media(max-width:860px){{.layout,.comp-grid{{grid-template-columns:1fr}}}}
 @media print{{body{{background:#fff;color:#000}}
   .rota-hdr,.hdr{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
+
+/* ── MAPA EXPANDER ── */
+.mapa-details{{margin-top:12px;border:1px solid #1e2535;border-radius:8px;overflow:hidden}}
+.mapa-details summary{{
+  padding:10px 16px;cursor:pointer;font-size:.82rem;font-weight:600;
+  color:#8892a4;background:#1a2030;list-style:none;
+  display:flex;align-items:center;gap:8px;
+  transition:background .2s,color .2s;
+}}
+.mapa-details summary:hover{{background:#1e2535;color:#e8eaf0}}
+.mapa-details[open] summary{{color:#e8eaf0;background:#1e2535;border-bottom:1px solid #1e2535}}
+.mapa-details summary::after{{content:"▼";margin-left:auto;font-size:.65rem;transition:transform .2s}}
+.mapa-details[open] summary::after{{transform:rotate(180deg)}}
+.mapa-details .mapa-wrap{{height:420px;border-radius:0;border:none}}
+
 </style></head><body>
 
 <nav class="nav">
@@ -844,15 +863,15 @@ tr:hover td{{background:#1a2030}}
 
 <!-- ═══════════════════════ PÁGINA 1 ═══════════════════════ -->
 <div id="p1" class="page active">
-<div class="hdr">
-  <h1>🚚 PoleWay · Análise de Rotas</h1>
-  <small>Gerado em {data_geracao} · OSRM · Mostrando ordem otimizada e pré-definida por rota</small>
+<div class="hdr" style="text-align:center">
+  <h1 style="text-align:center">🚚 PoleWay · Análise de Rotas</h1>
+  <small>Equipe 318 em análise… &nbsp;·&nbsp; Gerado em {data_geracao} · OSRM · Visualização de Cenários por Rota</small>
 </div>
 <div class="kpis-g">
   <div class="kpi"><div class="v">{n}</div><div class="l">Rotas</div></div>
   <div class="kpi"><div class="v">{med_cli:.0f}</div><div class="l">Média Clientes</div></div>
   <div class="kpi blue"><div class="v">{med_km_otim:.1f} km</div><div class="l">KM Médio Otimizado</div></div>
-  <div class="kpi amber"><div class="v">{med_km_pred:.1f} km</div><div class="l">KM Médio Pré-def.</div></div>
+  <div class="kpi amber"><div class="v">{med_km_pred:.1f} km</div><div class="l">KM Médio Atual</div></div>
   <div class="kpi"><div class="v">{minutos_para_hhmm(med_tmp)}</div><div class="l">Tempo Médio Otim.</div></div>
   <div class="kpi"><div class="v">{formatar_moeda(med_fat)}</div><div class="l">Fat. Médio</div></div>
 </div>
@@ -863,7 +882,7 @@ tr:hover td{{background:#1a2030}}
 <div id="p2" class="page">
 <div class="hdr">
   <h1>📊 Comparativo: Atual vs Otimizado</h1>
-  <small>Gerado em {data_geracao} · Potencial de ganho com roteamento por Nearest Neighbor</small>
+  <small>Gerado em {data_geracao} · Comparativo de Cenários e ganhos por Otimização.</small>
 </div>
 
 <div class="kpis-g">
@@ -890,8 +909,8 @@ tr:hover td{{background:#1a2030}}
 <table class="summary-table">
   <thead><tr>
     <th>Rota</th><th>Vendedor</th>
-    <th>KM Pré-def.</th><th>KM Otimiz.</th><th>Ganho KM</th>
-    <th>Desloc. Pré-def.</th><th>Desloc. Otimiz.</th><th>Ganho Desloc.</th>
+    <th>KM Atual</th><th>KM Otimiz.</th><th>Ganho KM</th>
+    <th>Desloc. Atual</th><th>Desloc. Otimiz.</th><th>Ganho Desloc.</th>
   </tr></thead>
   <tbody>{rows_p2_detail}</tbody>
   <tfoot><tr class="footer">
@@ -970,8 +989,8 @@ def main():
 
     # Header
     with aba_rotas:
-        st.markdown('<div class="page-title">🚚 PoleWay · Análise de Rotas</div>', unsafe_allow_html=True)
-        st.markdown('<div class="page-sub">Roteamento via OSRM · Ordem Otimizada vs Pré-definida</div>', unsafe_allow_html=True)
+        st.markdown('<div style="text-align:center"><div class="page-title">🚚 PoleWay · Análise de Rotas</div></div>', unsafe_allow_html=True)
+        st.markdown('<div style="text-align:center"><div class="page-sub">Equipe 318 em análise… &nbsp;·&nbsp; Roteamento via OSRM · Cenário Otimizado vs Atual</div></div>', unsafe_allow_html=True)
 
     if analisar:
         st.session_state.dados_exportar = []
@@ -979,7 +998,9 @@ def main():
         med_fat_g = 0
         if not df_fat_rotas.empty:
             fat_sel = df_fat_rotas[df_fat_rotas['Rota'].isin(rotas_selecionadas)]
-            med_fat_g = fat_sel['Faturamento'].mean() if not fat_sel.empty else 0
+            if not fat_sel.empty:
+                # Fat. médio = Soma dos faturamentos das rotas analisadas / Nº de rotas
+                med_fat_g = fat_sel['Faturamento'].sum() / len(rotas_selecionadas)
 
         with aba_rotas:
             c1, c2, c3, c4 = st.columns(4)
@@ -1005,10 +1026,13 @@ def main():
             if not df_vendedores.empty and 'Rota' in df_vendedores.columns:
                 vend = df_vendedores[df_vendedores['Rota'] == rota_num]
                 if not vend.empty:
-                    vendor_home = (vend.iloc[0]['latitude'], vend.iloc[0]['longitude'])
-                    col_nv = detectar_coluna(vend, ['nome','Nome','vendedor','Vendedor'])
-                    if col_nv:
-                        nome_vendedor = vend.iloc[0][col_nv]
+                    row_v = vend.iloc[0]
+                    # Coordenadas da base do vendedor (opcionais)
+                    if 'latitude' in row_v and 'longitude' in row_v and pd.notna(row_v['latitude']) and pd.notna(row_v['longitude']):
+                        vendor_home = (float(row_v['latitude']), float(row_v['longitude']))
+                    # Nome do vendedor — coluna "Vendedor" já padronizada no load_vendedores
+                    if 'Vendedor' in row_v and pd.notna(row_v['Vendedor']):
+                        nome_vendedor = str(row_v['Vendedor'])
 
             fat_rota = 0
             if not df_fat_rotas.empty:
@@ -1035,6 +1059,10 @@ def main():
             pct_km   = (ganho_km / tot_km_p  * 100) if tot_km_p  > 0 else 0
             pct_dl   = (ganho_dl / tot_dl_p * 100) if tot_dl_p > 0 else 0
 
+            # Criar mapas antecipadamente (necessário para exportação HTML)
+            mapa_otim = criar_mapa(clientes_otim, vendor_home, usar_osrm)
+            mapa_pred = criar_mapa(clientes_pred, vendor_home, usar_osrm)
+
             with aba_rotas:
                 st.markdown(f"""
                 <div class="rota-card">
@@ -1047,32 +1075,26 @@ def main():
 
                 # Linha de ganho rápido
                 col_g1, col_g2, col_g3 = st.columns(3)
-                col_g1.metric("KM Otimizado",    f"{tot_km_o:.1f} km", delta=f"-{ganho_km:.1f} km vs pré-def." if ganho_km>0 else f"+{abs(ganho_km):.1f} km vs pré-def.")
+                col_g1.metric("KM Otimizado",    f"{tot_km_o:.1f} km", delta=f"-{ganho_km:.1f} km vs Atual" if ganho_km>0 else f"+{abs(ganho_km):.1f} km vs Atual")
                 col_g2.metric("KM Atual", f"{tot_km_p:.1f} km")
                 col_g3.metric("Redução KM",      f"{ganho_km:.1f} km", delta=f"{pct_km:.1f}%")
 
-                # Mapas e tabelas lado a lado
+                # Tabela e mapa em coluna única: tabela → expander com mapa
                 st.markdown("**🔵 Rota Otimizada**")
-                col_mapa_o, col_tab_o = st.columns([1, 1])
-                with col_mapa_o:
-                    mapa_otim = criar_mapa(clientes_otim, vendor_home, usar_osrm)
-                    st_folium(mapa_otim, width=None, height=380, key=f"map_otim_{rota_num}", returned_objects=[])
-                with col_tab_o:
-                    def style_row(row):
-                        if row['Dia'] == 'TOTAL':
-                            return ['background-color:#2a1e0a;color:#f5c842;font-weight:700'] * len(row)
-                        return [''] * len(row)
-                    st.dataframe(tab_otim.style.apply(style_row, axis=1),
-                                 use_container_width=True, hide_index=True, height=300)
+                def style_row(row):
+                    if row['Dia'] == 'TOTAL':
+                        return ['background-color:#2a1e0a;color:#f5c842;font-weight:700'] * len(row)
+                    return [''] * len(row)
+                st.dataframe(tab_otim.style.apply(style_row, axis=1),
+                             use_container_width=True, hide_index=True, height=300)
+                with st.expander("🗺️ Visualizar Mapa — Otimizado"):
+                    st_folium(mapa_otim, width=None, height=420, key=f"map_otim_{rota_num}", returned_objects=[])
 
                 st.markdown("**🟡 Rota Atual**")
-                col_mapa_p, col_tab_p = st.columns([1, 1])
-                with col_mapa_p:
-                    mapa_pred = criar_mapa(clientes_pred, vendor_home, usar_osrm)
-                    st_folium(mapa_pred, width=None, height=380, key=f"map_pred_{rota_num}", returned_objects=[])
-                with col_tab_p:
-                    st.dataframe(tab_pred.style.apply(style_row, axis=1),
-                                 use_container_width=True, hide_index=True, height=300)
+                st.dataframe(tab_pred.style.apply(style_row, axis=1),
+                             use_container_width=True, hide_index=True, height=300)
+                with st.expander("🗺️ Visualizar Mapa — Atual"):
+                    st_folium(mapa_pred, width=None, height=420, key=f"map_pred_{rota_num}", returned_objects=[])
 
                 legenda = ''.join(
                     f'<span class="legenda-dot"><span style="background:{r["cor"]}"></span>{r["Dia"]}</span>'
@@ -1116,13 +1138,13 @@ def main():
                 pct_dl_gg   = (ganho_dl_g / tot_dl_p_g * 100) if tot_dl_p_g > 0 else 0
 
                 st.markdown('<div class="page-title">📊 Atual vs Otimizado</div>', unsafe_allow_html=True)
-                st.markdown('<div class="page-sub">Potencial de ganho aplicando Nearest Neighbor sobre a ordem pré-definida</div>', unsafe_allow_html=True)
+                st.markdown('<div class="page-sub">Potencial de ganho aplicando Nearest Neighbor sobre Cenário oodem Atual</div>', unsafe_allow_html=True)
 
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("KM Total Pré-def.",  f"{tot_km_p_g:.1f} km")
+                m1.metric("KM Total Atual",  f"{tot_km_p_g:.1f} km")
                 m2.metric("KM Total Otimizado", f"{tot_km_o_g:.1f} km",
                           delta=f"-{ganho_km_g:.1f} km ({pct_km_gg:.1f}%)")
-                m3.metric("Desloc. Pré-def.",   minutos_para_hhmm(tot_dl_p_g))
+                m3.metric("Desloc. Atual",   minutos_para_hhmm(tot_dl_p_g))
                 m4.metric("Desloc. Otimizado",  minutos_para_hhmm(tot_dl_o_g),
                           delta=f"-{minutos_para_hhmm(ganho_dl_g)} ({pct_dl_gg:.1f}%)")
 
@@ -1144,7 +1166,7 @@ def main():
                         <div class="comp-box">
                           <div class="comp-label">Rota {r['numero']} · {r['vendedor']}</div>
                           <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-                            <span style="font-size:.65rem;color:#f39c12;width:56px;text-align:right">Pré-def.</span>
+                            <span style="font-size:.65rem;color:#f39c12;width:56px;text-align:right">Atual</span>
                             <div style="flex:1;height:12px;background:#1e2535;border-radius:3px">
                               <div style="width:{pct_p:.1f}%;height:100%;background:linear-gradient(90deg,#f39c12,#e67e22);border-radius:3px"></div>
                             </div>
@@ -1173,7 +1195,7 @@ def main():
                         <div class="comp-box">
                           <div class="comp-label">Rota {r['numero']} · {r['vendedor']}</div>
                           <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-                            <span style="font-size:.65rem;color:#f39c12;width:56px;text-align:right">Pré-def.</span>
+                            <span style="font-size:.65rem;color:#f39c12;width:56px;text-align:right">Atual</span>
                             <div style="flex:1;height:12px;background:#1e2535;border-radius:3px">
                               <div style="width:{pct_p:.1f}%;height:100%;background:linear-gradient(90deg,#f39c12,#e67e22);border-radius:3px"></div>
                             </div>
@@ -1202,10 +1224,10 @@ def main():
                     rows_comp.append({
                         'Rota':            f"Rota {r['numero']}",
                         'Vendedor':        r['vendedor'],
-                        'KM Pré-def.':     f"{r['total_km_pred']:.1f}",
+                        'KM Atual':     f"{r['total_km_pred']:.1f}",
                         'KM Otimiz.':      f"{r['total_km_otim']:.1f}",
                         'Ganho KM':        f"{gkm:+.1f} ({pkm:.1f}%)",
-                        'Desloc. Pré-def.':minutos_para_hhmm(r['total_desloc_pred']),
+                        'Desloc. Atual':minutos_para_hhmm(r['total_desloc_pred']),
                         'Desloc. Otimiz.': minutos_para_hhmm(r['total_desloc_otim']),
                         'Ganho Desloc.':   f"{minutos_para_hhmm(abs(gdl))} ({pdl:.1f}%)",
                     })

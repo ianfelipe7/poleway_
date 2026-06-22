@@ -1,5 +1,5 @@
 """
-PoleWay - ANALISADOR DE ROTAS (OSRM) v3.0
+PoleWay - ANALISADOR DE ROTAS (OSRM) v3.2
 Compara cenário atual de visitas vs. cenário otimizado por IA.
 """
 
@@ -23,7 +23,7 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_318.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_321.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
@@ -762,6 +762,74 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
           <td style="color:{cor_dl};font-weight:600">{minutos_para_hhmm(abs(ganho_dl))} ({pct_dl:.1f}%)</td>
         </tr>"""
 
+    # ── Página 3: Ordem dos Clientes Otimizados
+    rows_p3 = ''
+    for rota in dados_rotas:
+        clientes_otim = rota.get('clientes_otim', [])
+        if not clientes_otim:
+            continue
+
+        # Agrupar por dia
+        por_dia = {}
+        for c in clientes_otim:
+            dia = c.get('cidade_display', '?')
+            por_dia.setdefault(dia, []).append(c)
+
+        tabelas_dia = ''
+        for dia, lista in por_dia.items():
+            lista = sorted(lista, key=lambda x: x.get('ordem', 0))
+            cor = lista[0].get('cor', '#999')
+            linhas = ''
+            for c in lista:
+                lat = c.get('latitude', '')
+                lon = c.get('longitude', '')
+                lat_fmt = f"{lat:.5f}" if isinstance(lat, float) else lat
+                lon_fmt = f"{lon:.5f}" if isinstance(lon, float) else lon
+                linhas += (
+                    f"<tr>"
+                    f"<td style='text-align:center;font-weight:700;color:{cor}'>{c.get('ordem','')}</td>"
+                    f"<td>{c.get('cod_cliente','')}</td>"
+                    f"<td>{c.get('nome_cliente','')}</td>"
+                    f"<td>{c.get('Cidade', c.get('cidade_display',''))}</td>"
+                    f"<td style='text-align:center'>{lat_fmt}</td>"
+                    f"<td style='text-align:center'>{lon_fmt}</td>"
+                    f"<td style='text-align:center'>{c.get('TempoVisita', 30):.0f} min</td>"
+                    f"</tr>"
+                )
+            tabelas_dia += f"""
+            <div style="margin-bottom:20px">
+              <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+                <span style="width:12px;height:12px;border-radius:50%;background:{cor};display:inline-block;flex-shrink:0"></span>
+                <span style="font-weight:600;color:#f0f2f8;font-size:.9rem">{dia}</span>
+                <span style="font-size:.75rem;color:#8892a4">{len(lista)} clientes</span>
+              </div>
+              <div class="tbl-wrap"><table>
+                <thead><tr>
+                  <th style="text-align:center">Ordem</th>
+                  <th>Cód. Cliente</th><th>Nome / Razão Social</th>
+                  <th>Cidade</th><th>Latitude</th><th>Longitude</th>
+                  <th style="text-align:center">T. Visita</th>
+                </tr></thead>
+                <tbody>{linhas}</tbody>
+              </table></div>
+            </div>"""
+
+        rows_p3 += f"""
+        <div class="rota-sec">
+          <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
+            <span class="rota-meta">{rota['total_clientes']} clientes</span>
+          </div>
+          <div class="rota-body">
+            <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+              <button class="xlsx-btn" onclick="exportarExcel('tbl-rota-{rota['numero']}',
+                'Rota_{rota['numero']}_{rota['vendedor'].replace(' ','_')}')">
+                ⬇️ Exportar Excel
+              </button>
+            </div>
+            <div id="tbl-rota-{rota['numero']}">{tabelas_dia}</div>
+          </div>
+        </div>"""
+
     html = f"""<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="UTF-8">
 <title>PoleWay · Relatório Comparativo</title>
@@ -854,11 +922,21 @@ tr:hover td{{background:#1a2030}}
 .mapa-details[open] summary::after{{transform:rotate(180deg)}}
 .mapa-details .mapa-wrap{{height:420px;border-radius:0;border:none}}
 
+/* ── XLSX BUTTON ── */
+.xlsx-btn{{
+  background:linear-gradient(135deg,#1a6b35,#27ae60);
+  color:#fff;border:none;border-radius:6px;padding:8px 18px;
+  font-size:.8rem;font-weight:600;cursor:pointer;
+  letter-spacing:.04em;transition:opacity .2s;
+}}
+.xlsx-btn:hover{{opacity:.85}}
+
 </style></head><body>
 
 <nav class="nav">
   <button class="nav-btn active" onclick="showPage('p1',this)">🚚 Análise de Rotas ({n})</button>
   <button class="nav-btn"       onclick="showPage('p2',this)">📊 Comparativo de Cenários</button>
+  <button class="nav-btn"       onclick="showPage('p3',this)">📋 Ordem de Visitas</button>
 </nav>
 
 <!-- ═══════════════════════ PÁGINA 1 ═══════════════════════ -->
@@ -930,6 +1008,19 @@ tr:hover td{{background:#1a2030}}
 </p>
 </div>
 
+<!-- ═══════════════════════ PÁGINA 3 ═══════════════════════ -->
+<div id="p3" class="page">
+<div class="hdr">
+  <h1>📋 Ordem de Visitas — Cenário Otimizado</h1>
+  <small>Sequência otimizada por Nearest Neighbor · Gerado em {data_geracao}</small>
+</div>
+{rows_p3}
+<p style="text-align:center;color:#3d4f6e;font-size:.75rem;margin-top:28px">
+  PoleWay · OSRM · {data_geracao}
+</p>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script>
 function showPage(id, btn) {{
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
@@ -937,9 +1028,73 @@ function showPage(id, btn) {{
   document.getElementById(id).classList.add('active');
   btn.classList.add('active');
 }}
+
+function exportarExcel(containerId, nomeArquivo) {{
+  var container = document.getElementById(containerId);
+  if (!container) {{ alert('Dados não encontrados.'); return; }}
+  var tables = container.querySelectorAll('table');
+  if (!tables.length) {{ alert('Nenhuma tabela encontrada.'); return; }}
+
+  var wb = XLSX.utils.book_new();
+
+  tables.forEach(function(tbl, idx) {{
+    // Pega o nome do dia do título anterior
+    var tituloEl = tbl.closest('div[style*="margin-bottom"]');
+    var diaLabel = 'Dia_' + (idx + 1);
+    if (tituloEl) {{
+      var spans = tituloEl.querySelectorAll('span');
+      if (spans.length >= 2) diaLabel = spans[1].textContent.trim().replace(/[^a-zA-Z0-9 ]/g,'').trim();
+    }}
+    var ws = XLSX.utils.table_to_sheet(tbl);
+    // Ajustar largura das colunas
+    ws['!cols'] = [{{wch:8}},{{wch:14}},{{wch:36}},{{wch:20}},{{wch:12}},{{wch:12}},{{wch:12}}];
+    XLSX.utils.book_append_sheet(wb, ws, diaLabel.substring(0, 31));
+  }});
+
+  XLSX.writeFile(wb, nomeArquivo + '.xlsx');
+}}
 </script>
 </body></html>"""
     return html
+
+# ── Exportação Excel: ordem de visitas otimizadas
+def gerar_excel_ordem_visitas(dados_rotas):
+    import io
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        for rota in dados_rotas:
+            clientes = rota.get('clientes_otim', [])
+            if not clientes:
+                continue
+            rows = []
+            for c in sorted(clientes, key=lambda x: (
+                    ORDEM_INVERSA.get(x.get('cidade_display', ''), 99),
+                    x.get('ordem', 0))):
+                rows.append({
+                    'Rota':        rota['numero'],
+                    'Vendedor':    rota['vendedor'],
+                    'Dia':         c.get('cidade_display', ''),
+                    'Ordem':       c.get('ordem', ''),
+                    'Cód. Cliente': c.get('cod_cliente', ''),
+                    'Nome':        c.get('nome_cliente', ''),
+                    'Cidade':      c.get('Cidade', ''),
+                    'Latitude':    c.get('latitude', ''),
+                    'Longitude':   c.get('longitude', ''),
+                    'T. Visita (min)': c.get('TempoVisita', 30),
+                })
+            if not rows:
+                continue
+            df_sheet = pd.DataFrame(rows)
+            sheet_name = f"Rota {rota['numero']}"[:31]
+            df_sheet.to_excel(writer, sheet_name=sheet_name, index=False)
+            # Ajustar larguras
+            ws = writer.sheets[sheet_name]
+            col_widths = [8, 20, 8, 8, 14, 36, 20, 12, 12, 16]
+            for i, w in enumerate(col_widths, 1):
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = w
+    output.seek(0)
+    return output.read()
+
 
 # ── Interface
 def main():
@@ -1118,6 +1273,8 @@ def main():
                 'tabela_otim': tab_otim, 'tabela_pred': tab_pred,
                 'resultado_otim': df_otim, 'resultado_pred': df_pred,
                 'mapa_otim': mapa_otim,   'mapa_pred':   mapa_pred,
+                'clientes_otim': clientes_otim,
+                'clientes_pred': clientes_pred,
             })
 
         prog.empty(); stat.empty()
@@ -1253,6 +1410,17 @@ def main():
                 f"poleway_{ts}.html", "text/html", use_container_width=True)
         with c3:
             st.info("Ctrl+P no navegador para exportar PDF")
+
+        # ── Exportar Excel com ordem dos clientes
+        st.markdown("#### 📋 Ordem de Visitas (Excel)")
+        excel_bytes = gerar_excel_ordem_visitas(st.session_state.dados_exportar)
+        st.download_button(
+            "⬇️ Exportar Ordem de Visitas (.xlsx)",
+            excel_bytes,
+            f"ordem_visitas_otimizado_{ts}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
 
     elif not analisar:
         with aba_rotas:

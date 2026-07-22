@@ -1,6 +1,6 @@
 """
-PoleWay - ANALISADOR DE ROTAS (OSRM) v3.2
-Compara cenário atual de visitas vs. cenário otimizado por IA.
+PoleWay - ANALISADOR DE ROTAS (OSRM) v3.3
+Versão Sprint Junho Finalizada
 """
 
 import pandas as pd
@@ -11,6 +11,7 @@ import requests
 from scipy.spatial.distance import euclidean #type: ignore
 from streamlit_folium import st_folium       #type: ignore
 import os
+import json
 from datetime import datetime
 import polyline                              #type: ignore
 
@@ -23,7 +24,7 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_321.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_308.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
@@ -200,6 +201,16 @@ def detectar_coluna(df, nomes):
                 return col
     return None
 
+def _json_default(o):
+    """Converte tipos numpy (int64/float64) para tipos nativos ao serializar JSON."""
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return str(o)
+
 def formatar_moeda(valor):
     if pd.isna(valor) or valor == 0:
         return "R$ 0"
@@ -351,6 +362,14 @@ def load_clientes():
 
         col_cidade = detectar_coluna(df, ['cidade','Cidade','dsCidadeComercial','nmCidade','municipio'])
         df['Cidade'] = df[col_cidade].apply(normalizar_cidade) if col_cidade else 'DESCONHECIDA'
+
+        # Endereço completo do cliente (usado no relatório PDF por rota)
+        col_endereco = detectar_coluna(df, [
+            'Endereço Completo','endereco completo','Endereço','endereco',
+            'Logradouro','logradouro','dsEndereco','Endereco Comercial'
+        ])
+        df['EnderecoCompleto'] = df[col_endereco].astype(str).fillna('') if col_endereco else ''
+
         return _carregar_tempo_atendimento(df)
     except:
         return pd.DataFrame()
@@ -406,8 +425,9 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
         df_rota['DiaSemana'].dropna().unique().tolist(),
         key=lambda d: ORDEM_INVERSA.get(d, 99)
     )
-    col_cli  = detectar_coluna(df_rota, ['cdCliente','codigo','Codigo','Cliente','id'])
-    col_nome = detectar_coluna(df_rota, ['nmFantasia','nome','Nome','razao_social'])
+    col_cli   = detectar_coluna(df_rota, ['cdCliente','codigo','Codigo','Cliente','id'])
+    col_razao = detectar_coluna(df_rota, ['RazãoSocial','Razão Social','razao_social','razao social','RazaoSocial','dsRazaoSocial','nmRazaoSocial','RAZAO_SOCIAL'])
+    col_nome  = detectar_coluna(df_rota, ['nmFantasia','nome_fantasia','Nome Fantasia','NomeFantasia','nome','Nome'])
     pernoites_rota = pernoites_data.get(rota_num, {})
     calcular = calcular_distancia_osrm if usar_osrm else calcular_distancia_euclidiana
 
@@ -442,10 +462,14 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
 
         for i, cli in enumerate(clientes_otim):
             cli_copy = dict(cli)
+            _razao = cli_copy.get(col_razao, '') if col_razao else ''
+            _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
             cli_copy.update({
                 'cor': cor, 'cidade_display': dia, 'ordem': i+1,
-                'cod_cliente':  cli_copy.get(col_cli,  '') if col_cli  else '',
-                'nome_cliente': cli_copy.get(col_nome, '') if col_nome else '',
+                'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
+                'razao_social':  _razao if _razao else _nome,
+                'nome_cliente':  _nome if _nome else _razao,
+                'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
                 'inicio_dia':   inicio_coords,
                 'termino_dia':  termino_coords,
             })
@@ -462,10 +486,14 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
 
         for i, cli in enumerate(clientes_pred):
             cli_copy = dict(cli)
+            _razao = cli_copy.get(col_razao, '') if col_razao else ''
+            _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
             cli_copy.update({
                 'cor': cor, 'cidade_display': dia, 'ordem': i+1,
-                'cod_cliente':  cli_copy.get(col_cli,  '') if col_cli  else '',
-                'nome_cliente': cli_copy.get(col_nome, '') if col_nome else '',
+                'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
+                'razao_social':  _razao if _razao else _nome,
+                'nome_cliente':  _nome if _nome else _razao,
+                'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
                 'inicio_dia':   inicio_coords,
                 'termino_dia':  termino_coords,
             })
@@ -643,8 +671,41 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
                 try: mapa_html_otim = f"<div class='mapa-wrap'>{rota['mapa_otim']._repr_html_()}</div>"
                 except: pass
             if rota.get('mapa_pred'):
-                try: mapa_html_pred = f"<div class='mapa-wrap'>{rota['mapa_pred']._repr_html_()}</div>"
+                try: mapa_html_pred = f"<div class='mapa-wrap' id='mapa-atual-{rota['numero']}'>{rota['mapa_pred']._repr_html_()}</div>"
                 except: pass
+
+        # ── Dados do Cenário Atual (para exportação em PDF, por rota)
+        clientes_pred_rota = rota.get('clientes_pred', [])
+        por_dia_pred = {}
+        for c in clientes_pred_rota:
+            por_dia_pred.setdefault(c.get('cidade_display', '?'), []).append(c)
+
+        ordem_visita_atual = []
+        for dia, lista in por_dia_pred.items():
+            lista = sorted(lista, key=lambda x: x.get('ordem', 0))
+            ordem_visita_atual.append({
+                'dia': dia,
+                'clientes': [{
+                    'ordem':    c.get('ordem', ''),
+                    'cod':      str(c.get('cod_cliente', '')),
+                    'nome':     str(c.get('nome_cliente', '')),
+                    'endereco': str(c.get('endereco_cliente', '')),
+                    'cidade':   str(c.get('Cidade', c.get('cidade_display', ''))),
+                    'tempo':    f"{float(c.get('TempoVisita', 30) or 30):.0f} min",
+                } for c in lista]
+            })
+
+        pdf_data_rota = {
+            'numero':          rota['numero'],
+            'vendedor':        rota['vendedor'],
+            'km_atual':        f"{rota['total_km_pred']:.1f}",
+            'desloc_atual':    minutos_para_hhmm(rota['total_desloc_pred']),
+            'total_clientes':  rota['total_clientes'],
+            'tem_mapa':        bool(mapa_html_pred),
+            'tabela_atual':    rota['tabela_pred'][['Dia','Início','Término','Clientes','KM','Atend.','Desloc.','Total']].to_dict('records'),
+            'ordem_visita':    ordem_visita_atual,
+        }
+        pdf_data_json = json.dumps(pdf_data_rota, ensure_ascii=False, default=_json_default)
 
         def _linhas_tab(tabela):
             out = ''
@@ -668,10 +729,16 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
 
         rows_p1 += f"""
         <div class="rota-sec">
+          <script type="application/json" id="pdf-data-{rota['numero']}">{pdf_data_json}</script>
           <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
             <span class="rota-meta">{formatar_moeda(rota.get('fat_rota',0))}</span>
           </div>
           <div class="rota-body">
+            <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
+              <button class="pdf-btn" onclick="exportarPDFRotaAtual({rota['numero']})">
+                Exportar PDF - Cenario Atual
+              </button>
+            </div>
             <div class="kpis">
               <div class="kpi"><div class="v">{rota['total_clientes']}</div><div class="l">Clientes</div></div>
               <div class="kpi"><div class="v">{rota['total_km_otim']:.1f} km</div><div class="l">KM Otimizado</div></div>
@@ -680,7 +747,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
               <div class="kpi"><div class="v">{minutos_para_hhmm(rota['total_desloc_pred'])}</div><div class="l">Desloc. Atual</div></div>
               <div class="kpi"><div class="v">{formatar_moeda(rota.get('fat_rota',0))}</div><div class="l">Faturamento</div></div>
             </div>
-            <h4 style="color:#3498db;margin:12px 0 6px">🔵 Cenário Otimizado </h4>
+            <h4 style="color:#F45C08;margin:12px 0 6px">🟠 Cenário Otimizado </h4>
             <div class="tbl-wrap"><table>
               <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
                 <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th>
@@ -781,19 +848,16 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
             cor = lista[0].get('cor', '#999')
             linhas = ''
             for c in lista:
-                lat = c.get('latitude', '')
-                lon = c.get('longitude', '')
-                lat_fmt = f"{lat:.5f}" if isinstance(lat, float) else lat
-                lon_fmt = f"{lon:.5f}" if isinstance(lon, float) else lon
                 linhas += (
                     f"<tr>"
-                    f"<td style='text-align:center;font-weight:700;color:{cor}'>{c.get('ordem','')}</td>"
+                    f"<td>{rota['numero']}</td>"
+                    f"<td>{ORDEM_INVERSA.get(dia, dia)}</td>"
                     f"<td>{c.get('cod_cliente','')}</td>"
+                    f"<td style='text-align:center;font-weight:700;color:{cor}'>{c.get('ordem','')}</td>"
+                    f"<td>{c.get('razao_social','')}</td>"
                     f"<td>{c.get('nome_cliente','')}</td>"
                     f"<td>{c.get('Cidade', c.get('cidade_display',''))}</td>"
-                    f"<td style='text-align:center'>{lat_fmt}</td>"
-                    f"<td style='text-align:center'>{lon_fmt}</td>"
-                    f"<td style='text-align:center'>{c.get('TempoVisita', 30):.0f} min</td>"
+                    f"<td>{rota['vendedor']}</td>"
                     f"</tr>"
                 )
             tabelas_dia += f"""
@@ -805,10 +869,10 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
               </div>
               <div class="tbl-wrap"><table>
                 <thead><tr>
+                  <th>Rota</th><th>Dia</th><th>Cód. Cliente</th>
                   <th style="text-align:center">Ordem</th>
-                  <th>Cód. Cliente</th><th>Nome / Razão Social</th>
-                  <th>Cidade</th><th>Latitude</th><th>Longitude</th>
-                  <th style="text-align:center">T. Visita</th>
+                  <th>Razão Social</th><th>Nome</th>
+                  <th>Cidade</th><th>Vendedor</th>
                 </tr></thead>
                 <tbody>{linhas}</tbody>
               </table></div>
@@ -838,7 +902,9 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
 body{{font-family:'Segoe UI',sans-serif;background:#0f1117;color:#e8eaf0}}
 
 /* ── NAV ── */
-.nav{{display:flex;background:#161b27;border-bottom:2px solid #1e2535;position:sticky;top:0;z-index:99}}
+.nav{{display:flex;align-items:center;background:#161b27;border-bottom:2px solid #1e2535;position:sticky;top:0;z-index:99}}
+.nav-logo{{display:flex;align-items:center;padding:0 20px;flex-shrink:0;border-right:1px solid #1e2535;height:52px}}
+.nav-logo img{{height:24px;width:auto;display:block}}
 .nav-btn{{flex:1;padding:14px 20px;text-align:center;cursor:pointer;font-weight:600;
   font-size:.85rem;color:#8892a4;border:none;background:none;letter-spacing:.06em;
   text-transform:uppercase;transition:all .2s;border-bottom:3px solid transparent}}
@@ -854,7 +920,7 @@ body{{font-family:'Segoe UI',sans-serif;background:#0f1117;color:#e8eaf0}}
 .kpi{{background:#161b27;border:1px solid #1e2535;border-radius:8px;padding:14px;text-align:center}}
 .kpi .v{{font-size:1.4rem;font-weight:700;color:#fff}}
 .kpi .l{{font-size:.7rem;color:#8892a4;text-transform:uppercase;letter-spacing:.06em;margin-top:2px}}
-.kpi.green .v{{color:#2ecc71}} .kpi.blue .v{{color:#3498db}} .kpi.amber .v{{color:#f39c12}}
+.kpi.green .v{{color:#2ecc71}} .kpi.blue .v{{color:#F45C08}} .kpi.amber .v{{color:#f39c12}}
 .section-title{{font-size:1.05rem;font-weight:600;color:#f0f2f8;margin:24px 0 12px;
   padding-bottom:8px;border-bottom:1px solid #1e2535}}
 
@@ -888,11 +954,11 @@ tr:hover td{{background:#1a2030}}
 .bar-row{{display:flex;align-items:center;gap:8px;margin-bottom:4px}}
 .bar-tag{{font-size:.65rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
   width:56px;flex-shrink:0;text-align:right;padding-right:4px}}
-.bar-tag.pred{{color:#f39c12}} .bar-tag.otim{{color:#3498db}}
+.bar-tag.pred{{color:#f39c12}} .bar-tag.otim{{color:#F45C08}}
 .bar-track{{flex:1;height:14px;background:#1e2535;border-radius:4px;overflow:hidden}}
 .bar-fill{{height:100%;border-radius:4px;transition:width .6s ease}}
 .bar-fill.pred-fill{{background:linear-gradient(90deg,#f39c12,#e67e22)}}
-.bar-fill.otim-fill{{background:linear-gradient(90deg,#3498db,#2980b9)}}
+.bar-fill.otim-fill{{background:linear-gradient(90deg,#F45C08,#C24606)}}
 .bar-val{{font-size:.75rem;color:#8892a4;width:62px;flex-shrink:0}}
 .bar-delta{{font-size:.74rem;margin-top:2px;margin-left:64px;font-weight:600}}
 .scatter-wrap{{background:#161b27;border:1px solid #1e2535;border-radius:10px;
@@ -930,6 +996,16 @@ tr:hover td{{background:#1a2030}}
   letter-spacing:.04em;transition:opacity .2s;
 }}
 .xlsx-btn:hover{{opacity:.85}}
+
+/* ── PDF BUTTON ── */
+.pdf-btn{{
+  background:linear-gradient(135deg,#a52a1f,#c0392b);
+  color:#fff;border:none;border-radius:6px;padding:8px 18px;
+  font-size:.8rem;font-weight:600;cursor:pointer;
+  letter-spacing:.04em;transition:opacity .2s;
+}}
+.pdf-btn:hover{{opacity:.85}}
+.pdf-btn:disabled{{opacity:.5;cursor:wait}}
 
 </style></head><body>
 
@@ -1021,7 +1097,176 @@ tr:hover td{{background:#1a2030}}
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
 <script>
+async function exportarPDFRotaAtual(numero) {{
+  var btn = event ? event.target.closest('button') : null;
+  var dataEl = document.getElementById('pdf-data-' + numero);
+  if (!dataEl) {{ alert('Dados da rota nao encontrados.'); return; }}
+  var d = JSON.parse(dataEl.textContent);
+
+  if (btn) {{ btn.disabled = true; btn.textContent = 'Gerando PDF...'; }}
+
+  try {{
+    var {{ jsPDF }} = window.jspdf;
+    var doc = new jsPDF({{ orientation: 'portrait', unit: 'mm', format: 'a4' }});
+    var pageW = doc.internal.pageSize.getWidth();
+    var pageH = doc.internal.pageSize.getHeight();
+    var margin = 15;
+    var contentW = pageW - margin * 2;
+    var y = margin;
+
+    // Paleta profissional (tons de laranja institucionais, base #F45C08)
+    var corPrimaria   = [194, 70, 6];    // laranja escuro #C24606 (titulos, cabecalhos de tabela)
+    var corAccent     = [244, 92, 8];    // laranja vibrante #F45C08 (linha e destaques)
+    var corTexto      = [45, 45, 50];    // texto padrao
+    var corTextoSuave = [110, 116, 128]; // texto secundario
+    var corLinha      = [225, 227, 232]; // linhas divisorias
+    var corFundoAlt   = [250, 240, 232]; // fundo linhas alternadas (tom quente suave)
+
+    function novaPagina() {{
+      doc.addPage();
+      y = margin;
+      desenharCabecalhoPagina();
+    }}
+
+    function garantirEspaco(alturaNecessaria) {{
+      if (y + alturaNecessaria > pageH - 18) {{
+        novaPagina();
+      }}
+    }}
+
+    function desenharCabecalhoPagina() {{
+      doc.setDrawColor(corAccent[0], corAccent[1], corAccent[2]);
+      doc.setLineWidth(0.6);
+      doc.line(margin, 10, pageW - margin, 10);
+      doc.setFontSize(8);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(corTextoSuave[0], corTextoSuave[1], corTextoSuave[2]);
+      doc.text('PoleWay - Relatorio de Rota', margin, 7);
+      doc.text('Rota ' + d.numero, pageW - margin, 7, {{ align: 'right' }});
+    }}
+
+    function tituloSecao(texto) {{
+      garantirEspaco(14);
+      doc.setFontSize(11);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(corPrimaria[0], corPrimaria[1], corPrimaria[2]);
+      doc.text(texto, margin, y);
+      y += 1.5;
+      doc.setDrawColor(corLinha[0], corLinha[1], corLinha[2]);
+      doc.setLineWidth(0.3);
+      doc.line(margin, y, pageW - margin, y);
+      y += 6;
+    }}
+
+    // -- Capa / cabecalho do documento
+    doc.setFillColor(corPrimaria[0], corPrimaria[1], corPrimaria[2]);
+    doc.rect(0, 0, pageW, 30, 'F');
+    doc.setDrawColor(corAccent[0], corAccent[1], corAccent[2]);
+    doc.setLineWidth(1.2);
+    doc.line(0, 30, pageW, 30);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.setTextColor(255, 255, 255);
+    doc.text('Relatorio de Rota - Cenario Atual', margin, 14);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(10.5);
+    doc.setTextColor(220, 222, 228);
+    doc.text('Rota ' + d.numero + ' - ' + d.vendedor, margin, 22);
+
+    doc.setFontSize(8);
+    doc.setTextColor(190, 194, 204);
+    doc.text('Gerado em ' + new Date().toLocaleString('pt-BR'), pageW - margin, 22, {{ align: 'right' }});
+
+    y = 40;
+
+    // -- Indicadores principais
+    tituloSecao('Indicadores Principais');
+    var kpis = [
+      ['Distancia Total (Atual)', d.km_atual + ' km'],
+      ['Tempo de Deslocamento (Atual)', d.desloc_atual],
+      ['Quantidade de Clientes', String(d.total_clientes)],
+    ];
+    doc.autoTable({{
+      startY: y, margin: {{ left: margin, right: margin }}, theme: 'plain',
+      body: kpis,
+      styles: {{ fontSize: 9.5, cellPadding: {{ top: 2, bottom: 2, left: 0, right: 4 }}, textColor: corTexto }},
+      columnStyles: {{
+        0: {{ fontStyle: 'normal', textColor: corTextoSuave, cellWidth: 70 }},
+        1: {{ fontStyle: 'bold', textColor: corPrimaria }}
+      }}
+    }});
+    y = doc.lastAutoTable.finalY + 8;
+
+    // -- Resumo por dia
+    tituloSecao('Cenario Atual - Resumo por Dia');
+    doc.autoTable({{
+      startY: y, margin: {{ left: margin, right: margin }},
+      head: [['Dia','Inicio','Termino','Clientes','KM','Atendimento','Deslocamento','Total']],
+      body: d.tabela_atual.map(function(r) {{
+        return [r['Dia'], r['Início'], r['Término'], r['Clientes'], r['KM'], r['Atend.'], r['Desloc.'], r['Total']];
+      }}),
+      styles: {{ fontSize: 8, cellPadding: 3, textColor: corTexto, lineColor: corLinha, lineWidth: 0.2 }},
+      headStyles: {{ fillColor: corPrimaria, textColor: [255,255,255], fontStyle: 'bold', halign: 'center' }},
+      alternateRowStyles: {{ fillColor: corFundoAlt }},
+      columnStyles: {{ 3: {{ halign: 'center' }}, 4: {{ halign: 'center' }}, 5: {{ halign: 'center' }}, 6: {{ halign: 'center' }}, 7: {{ halign: 'center' }} }},
+      didParseCell: function(data) {{
+        if (data.row.raw && data.row.raw[0] === 'TOTAL') {{
+          data.cell.styles.fillColor = [235, 238, 243];
+          data.cell.styles.textColor = corPrimaria;
+          data.cell.styles.fontStyle = 'bold';
+        }}
+      }},
+      didDrawPage: function() {{ desenharCabecalhoPagina(); }}
+    }});
+    y = doc.lastAutoTable.finalY + 8;
+
+    // -- Ordem de visita por dia
+    d.ordem_visita.forEach(function(grupo) {{
+      garantirEspaco(20);
+      tituloSecao('Ordem de Visita - ' + grupo.dia);
+      doc.autoTable({{
+        startY: y, margin: {{ left: margin, right: margin }},
+        head: [['Ordem','Cod. Cliente','Nome / Razao Social','Endereco Completo','Cidade','T. Visita']],
+        body: grupo.clientes.map(function(c) {{
+          return [c.ordem, c.cod, c.nome, c.endereco, c.cidade, c.tempo];
+        }}),
+        styles: {{ fontSize: 7.5, cellPadding: 2.5, textColor: corTexto, lineColor: corLinha, lineWidth: 0.2 }},
+        headStyles: {{ fillColor: corPrimaria, textColor: [255,255,255], fontStyle: 'bold' }},
+        alternateRowStyles: {{ fillColor: corFundoAlt }},
+        columnStyles: {{ 0: {{ halign: 'center', cellWidth: 14 }}, 3: {{ cellWidth: 45 }}, 5: {{ halign: 'center', cellWidth: 18 }} }},
+        didDrawPage: function() {{ desenharCabecalhoPagina(); }}
+      }});
+      y = doc.lastAutoTable.finalY + 8;
+    }});
+
+    // -- Rodape com numeracao de paginas
+    var totalPaginas = doc.internal.getNumberOfPages();
+    for (var p = 1; p <= totalPaginas; p++) {{
+      doc.setPage(p);
+      doc.setDrawColor(corLinha[0], corLinha[1], corLinha[2]);
+      doc.setLineWidth(0.2);
+      doc.line(margin, pageH - 14, pageW - margin, pageH - 14);
+      doc.setFontSize(7.5);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(corTextoSuave[0], corTextoSuave[1], corTextoSuave[2]);
+      doc.text('PoleWay - Sistema de Otimizacao de Rotas', margin, pageH - 9);
+      doc.text('Pagina ' + p + ' de ' + totalPaginas, pageW - margin, pageH - 9, {{ align: 'right' }});
+    }}
+
+    doc.save('Rota_' + d.numero + '_' + d.vendedor.replace(/\\s+/g,'_') + '_Atual.pdf');
+  }} catch (err) {{
+    console.error(err);
+    alert('Erro ao gerar PDF: ' + err.message);
+  }} finally {{
+    if (btn) {{ btn.disabled = false; btn.textContent = 'Exportar PDF - Cenario Atual'; }}
+  }}
+}}
+
 function showPage(id, btn) {{
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
@@ -1031,7 +1276,7 @@ function showPage(id, btn) {{
 
 function exportarExcel(containerId, nomeArquivo) {{
   var container = document.getElementById(containerId);
-  if (!container) {{ alert('Dados não encontrados.'); return; }}
+  if (!container) {{ alert('Dados nao encontrados.'); return; }}
   var tables = container.querySelectorAll('table');
   if (!tables.length) {{ alert('Nenhuma tabela encontrada.'); return; }}
 
@@ -1046,8 +1291,8 @@ function exportarExcel(containerId, nomeArquivo) {{
       if (spans.length >= 2) diaLabel = spans[1].textContent.trim().replace(/[^a-zA-Z0-9 ]/g,'').trim();
     }}
     var ws = XLSX.utils.table_to_sheet(tbl);
-    // Ajustar largura das colunas
-    ws['!cols'] = [{{wch:8}},{{wch:14}},{{wch:36}},{{wch:20}},{{wch:12}},{{wch:12}},{{wch:12}}];
+    // Ajustar largura das colunas: Rota, Dia, Cód. Cliente, Ordem, Razão Social, Nome, Cidade, Vendedor
+    ws['!cols'] = [{{wch:8}},{{wch:14}},{{wch:14}},{{wch:8}},{{wch:32}},{{wch:32}},{{wch:20}},{{wch:20}}];
     XLSX.utils.book_append_sheet(wb, ws, diaLabel.substring(0, 31));
   }});
 
@@ -1071,16 +1316,14 @@ def gerar_excel_ordem_visitas(dados_rotas):
                     ORDEM_INVERSA.get(x.get('cidade_display', ''), 99),
                     x.get('ordem', 0))):
                 rows.append({
-                    'Rota':        rota['numero'],
-                    'Vendedor':    rota['vendedor'],
-                    'Dia':         c.get('cidade_display', ''),
-                    'Ordem':       c.get('ordem', ''),
-                    'Cód. Cliente': c.get('cod_cliente', ''),
-                    'Nome':        c.get('nome_cliente', ''),
-                    'Cidade':      c.get('Cidade', ''),
-                    'Latitude':    c.get('latitude', ''),
-                    'Longitude':   c.get('longitude', ''),
-                    'T. Visita (min)': c.get('TempoVisita', 30),
+                    'Rota':          rota['numero'],
+                    'Dia':           ORDEM_INVERSA.get(c.get('cidade_display', ''), c.get('cidade_display', '')),
+                    'Cód. Cliente':  c.get('cod_cliente', ''),
+                    'Ordem':         c.get('ordem', ''),
+                    'Razão Social':  c.get('razao_social', ''),
+                    'Nome':          c.get('nome_cliente', ''),
+                    'Cidade':        c.get('Cidade', ''),
+                    'Vendedor':      rota['vendedor'],
                 })
             if not rows:
                 continue
@@ -1089,7 +1332,7 @@ def gerar_excel_ordem_visitas(dados_rotas):
             df_sheet.to_excel(writer, sheet_name=sheet_name, index=False)
             # Ajustar larguras
             ws = writer.sheets[sheet_name]
-            col_widths = [8, 20, 8, 8, 14, 36, 20, 12, 12, 16]
+            col_widths = [8, 8, 14, 8, 32, 32, 20, 20]
             for i, w in enumerate(col_widths, 1):
                 ws.column_dimensions[ws.cell(1, i).column_letter].width = w
     output.seek(0)

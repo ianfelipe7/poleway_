@@ -24,13 +24,38 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_308.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_328.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
 ARQUIVO_PERNOITES         = os.path.join(_DIR, "pernoites.xlsx")
 COLUNA_ROTA               = "Rota"
 OSRM_BASE_URL             = "https://router.project-osrm.org"
+
+
+NOME_ARQUIVO_CLIENTES     = os.path.splitext(os.path.basename(ARQUIVO_CLIENTES))[0]
+ARQUIVOS_COM_VISITA_POLE  = {
+    "rotas_processadas_308", "rotas_processadas_309",
+    "rotas_processadas_323", "rotas_processadas_328",
+}
+ROTAS_SEM_VISITA_POLE     = {203, 200, 210, 211}
+INSERIR_VISITA_POLE       = NOME_ARQUIVO_CLIENTES in ARQUIVOS_COM_VISITA_POLE
+
+VISITA_POLE_ALIMENTOS = {
+    '_fixo':            True,
+    'cod_cliente':       '1000000',
+    'razao_social':      'Pole Alimentos',
+    'nome_cliente':      'Pole Alimentos',
+    'Cidade':            'Maracanaú',
+    'cidade_display':    None,
+    'EnderecoCompleto':  '',
+    'endereco_cliente':  '',
+    'latitude':          -3.8748,
+    'longitude':         -38.6000,
+    'TempoVisita':       120,
+    'Visita':            np.nan,
+    'DiaSemana':         'Sex',
+}
 
 ORDEM_DIA_SEMANA = {1:'Seg', 2:'Ter', 3:'Qua', 4:'Qui', 5:'Sex', 6:'Sáb', 7:'Dom'}
 ORDEM_INVERSA    = {v: k for k, v in ORDEM_DIA_SEMANA.items()}
@@ -370,6 +395,11 @@ def load_clientes():
         ])
         df['EnderecoCompleto'] = df[col_endereco].astype(str).fillna('') if col_endereco else ''
 
+        # Coluna Atendimento (usada para excluir clientes "Sem Atendimento"
+        # da plotagem/roteirização, mas mantendo-os para consulta em pop-up)
+        col_atendimento = detectar_coluna(df, ['Atendimento','atendimento','ATENDIMENTO'])
+        df['Atendimento'] = df[col_atendimento] if col_atendimento else np.nan
+
         return _carregar_tempo_atendimento(df)
     except:
         return pd.DataFrame()
@@ -419,7 +449,7 @@ def calcular_metricas_sequencia(clientes_ord, inicio_latlon, termino_latlon, cal
 # ── Análise de rota (ambos os modos)
 def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data, usar_osrm=True):
     if df_rota.empty:
-        return None, None, None, None
+        return None, None, None, None, None
 
     dias_da_rota = sorted(
         df_rota['DiaSemana'].dropna().unique().tolist(),
@@ -434,13 +464,41 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
     # Verifica se existe coluna Visita com dados
     tem_visita = df_rota['Visita'].notna().any()
 
+    # Rota (int), usado para checar exceção da visita fixa Pole Alimentos
+    try:
+        rota_num_int = int(rota_num)
+    except (TypeError, ValueError):
+        rota_num_int = None
+
     resultados_otim, todos_clientes_otim = [], []
     resultados_pred, todos_clientes_pred = [], []
+    clientes_sem_atendimento = []   # Cód Cliente, Nome Fantasia, Cidade — p/ pop-up no relatório
 
     for idx, dia in enumerate(dias_da_rota):
         dia_num = ORDEM_INVERSA.get(dia)
         df_dia  = df_rota[df_rota['DiaSemana'] == dia].copy()
         if df_dia.empty:
+            continue
+
+        # ── Desconsiderar clientes "Sem Atendimento" da plotagem/roteirização
+        # (mas mantê-los à parte para consulta via pop-up no relatório)
+        if 'Atendimento' in df_dia.columns:
+            mask_sem = df_dia['Atendimento'].astype(str).str.strip().str.lower() == 'sem atendimento'
+        else:
+            mask_sem = pd.Series(False, index=df_dia.index)
+        df_dia_sem      = df_dia[mask_sem]
+        df_dia_atendido = df_dia[~mask_sem]
+
+        for _, row in df_dia_sem.iterrows():
+            _nome_sem  = row.get(col_nome, '')  if col_nome  else ''
+            _razao_sem = row.get(col_razao, '') if col_razao else ''
+            clientes_sem_atendimento.append({
+                'cod':    str(row.get(col_cli, '')) if col_cli else '',
+                'nome':   str(_nome_sem if _nome_sem else _razao_sem),
+                'cidade': str(row.get('Cidade', '')),
+            })
+
+        if df_dia_atendido.empty:
             continue
 
         cor = CITY_COLORS[idx % len(CITY_COLORS)]
@@ -453,26 +511,43 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
         inicio_desc    = inicio_coords[2]  if len(inicio_coords)  > 2 else ''
         termino_desc   = termino_coords[2] if len(termino_coords) > 2 else ''
 
-        registros = df_dia.to_dict('records')
+        registros = df_dia_atendido.to_dict('records')
+
+        # Visita fixa Pole Alimentos: só na sexta-feira (Sex), só quando
+        # ARQUIVO_CLIENTES for um dos arquivos habilitados, e não nas rotas
+        # de exceção. Não participa da otimização — é sempre anexada por
+        # último, após a ordenação, em ambos os cenários.
+        inserir_pole_aqui = (
+            INSERIR_VISITA_POLE and dia == 'Sex' and
+            rota_num_int not in ROTAS_SEM_VISITA_POLE
+        )
 
         # ── Cenário Otimizado
         clientes_otim = order_nearest_neighbor(registros, inicio_latlon)
+        if inserir_pole_aqui:
+            clientes_otim = clientes_otim + [dict(VISITA_POLE_ALIMENTOS)]
         km_otim, desloc_otim, atend_otim = calcular_metricas_sequencia(
             clientes_otim, inicio_latlon, termino_latlon, calcular)
 
         for i, cli in enumerate(clientes_otim):
             cli_copy = dict(cli)
-            _razao = cli_copy.get(col_razao, '') if col_razao else ''
-            _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
-            cli_copy.update({
-                'cor': cor, 'cidade_display': dia, 'ordem': i+1,
-                'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
-                'razao_social':  _razao if _razao else _nome,
-                'nome_cliente':  _nome if _nome else _razao,
-                'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
-                'inicio_dia':   inicio_coords,
-                'termino_dia':  termino_coords,
-            })
+            if cli_copy.get('_fixo'):
+                cli_copy.update({
+                    'cor': cor, 'cidade_display': dia, 'ordem': i+1,
+                    'inicio_dia': inicio_coords, 'termino_dia': termino_coords,
+                })
+            else:
+                _razao = cli_copy.get(col_razao, '') if col_razao else ''
+                _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
+                cli_copy.update({
+                    'cor': cor, 'cidade_display': dia, 'ordem': i+1,
+                    'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
+                    'razao_social':  _razao if _razao else _nome,
+                    'nome_cliente':  _nome if _nome else _razao,
+                    'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
+                    'inicio_dia':   inicio_coords,
+                    'termino_dia':  termino_coords,
+                })
             todos_clientes_otim.append(cli_copy)
 
         # ── Cenário Atual
@@ -480,23 +555,31 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
             clientes_pred = order_predefined(registros)
         else:
             clientes_pred = list(registros)  # mantém ordem original do arquivo
+        if inserir_pole_aqui:
+            clientes_pred = clientes_pred + [dict(VISITA_POLE_ALIMENTOS)]
 
         km_pred, desloc_pred, atend_pred = calcular_metricas_sequencia(
             clientes_pred, inicio_latlon, termino_latlon, calcular)
 
         for i, cli in enumerate(clientes_pred):
             cli_copy = dict(cli)
-            _razao = cli_copy.get(col_razao, '') if col_razao else ''
-            _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
-            cli_copy.update({
-                'cor': cor, 'cidade_display': dia, 'ordem': i+1,
-                'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
-                'razao_social':  _razao if _razao else _nome,
-                'nome_cliente':  _nome if _nome else _razao,
-                'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
-                'inicio_dia':   inicio_coords,
-                'termino_dia':  termino_coords,
-            })
+            if cli_copy.get('_fixo'):
+                cli_copy.update({
+                    'cor': cor, 'cidade_display': dia, 'ordem': i+1,
+                    'inicio_dia': inicio_coords, 'termino_dia': termino_coords,
+                })
+            else:
+                _razao = cli_copy.get(col_razao, '') if col_razao else ''
+                _nome  = cli_copy.get(col_nome,  '') if col_nome  else ''
+                cli_copy.update({
+                    'cor': cor, 'cidade_display': dia, 'ordem': i+1,
+                    'cod_cliente':   cli_copy.get(col_cli,  '') if col_cli  else '',
+                    'razao_social':  _razao if _razao else _nome,
+                    'nome_cliente':  _nome if _nome else _razao,
+                    'endereco_cliente': cli_copy.get('EnderecoCompleto', ''),
+                    'inicio_dia':   inicio_coords,
+                    'termino_dia':  termino_coords,
+                })
             todos_clientes_pred.append(cli_copy)
 
         # Faturamento por dia
@@ -512,7 +595,7 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
                     (df_fat_cidades['CdCliente'].isin(cods))
                 )
             else:
-                cidades_dia = df_dia['Cidade'].dropna().unique().tolist()
+                cidades_dia = df_dia_atendido['Cidade'].dropna().unique().tolist()
                 mask = (
                     (df_fat_cidades['Rota']   == rota_num) &
                     (df_fat_cidades['Cidade'].isin(cidades_dia))
@@ -538,7 +621,7 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
 
     df_otim = pd.DataFrame(resultados_otim)
     df_pred = pd.DataFrame(resultados_pred)
-    return df_otim, todos_clientes_otim, df_pred, todos_clientes_pred
+    return df_otim, todos_clientes_otim, df_pred, todos_clientes_pred, clientes_sem_atendimento
 
 # ── Mapa
 def criar_mapa(clientes, vendor_home, usar_osrm=True):
@@ -707,6 +790,10 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         }
         pdf_data_json = json.dumps(pdf_data_rota, ensure_ascii=False, default=_json_default)
 
+        # ── Clientes "Sem Atendimento" (excluídos da roteirização) — dados p/ pop-up
+        lista_sem_atendimento = rota.get('sem_atendimento', []) or []
+        sem_atendimento_json  = json.dumps(lista_sem_atendimento, ensure_ascii=False, default=_json_default)
+
         def _linhas_tab(tabela):
             out = ''
             for _, row in tabela.iterrows():
@@ -730,11 +817,15 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         rows_p1 += f"""
         <div class="rota-sec">
           <script type="application/json" id="pdf-data-{rota['numero']}">{pdf_data_json}</script>
+          <script type="application/json" id="sem-atendimento-{rota['numero']}">{sem_atendimento_json}</script>
           <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
             <span class="rota-meta">{formatar_moeda(rota.get('fat_rota',0))}</span>
           </div>
           <div class="rota-body">
-            <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
+            <div style="display:flex;justify-content:flex-end;gap:10px;margin-bottom:12px">
+              <button class="sem-atend-btn" onclick="abrirModalSemAtendimento({rota['numero']})">
+                🚫 Sem Atendimento ({len(lista_sem_atendimento)})
+              </button>
               <button class="pdf-btn" onclick="exportarPDFRotaAtual({rota['numero']})">
                 Exportar PDF - Cenario Atual
               </button>
@@ -1007,7 +1098,47 @@ tr:hover td{{background:#1a2030}}
 .pdf-btn:hover{{opacity:.85}}
 .pdf-btn:disabled{{opacity:.5;cursor:wait}}
 
+/* ── SEM ATENDIMENTO BUTTON + MODAL ── */
+.sem-atend-btn{{
+  background:linear-gradient(135deg,#4a4f5e,#6b7280);
+  color:#fff;border:none;border-radius:6px;padding:8px 18px;
+  font-size:.8rem;font-weight:600;cursor:pointer;
+  letter-spacing:.04em;transition:opacity .2s;
+}}
+.sem-atend-btn:hover{{opacity:.85}}
+.modal-overlay{{
+  display:none;position:fixed;inset:0;background:rgba(6,8,14,.72);
+  z-index:1000;align-items:center;justify-content:center;padding:20px;
+}}
+.modal-overlay.open{{display:flex}}
+.modal-box{{
+  background:#161b27;border:1px solid #1e2535;border-radius:10px;
+  max-width:640px;width:100%;max-height:80vh;overflow:auto;
+  padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,.5);
+}}
+.modal-box h3{{margin:0 0 4px;color:#f0f2f8;font-size:1.02rem}}
+.modal-box .modal-sub{{color:#8892a4;font-size:.78rem;margin-bottom:14px}}
+.modal-close-btn{{
+  float:right;background:none;border:none;color:#8892a4;font-size:1.1rem;
+  cursor:pointer;line-height:1;
+}}
+.modal-close-btn:hover{{color:#e8eaf0}}
+.modal-box table{{width:100%;border-collapse:collapse;font-size:.8rem}}
+.modal-box th{{background:#1e2535;color:#8892a4;padding:8px 10px;text-align:left;
+  font-size:.68rem;text-transform:uppercase;letter-spacing:.05em}}
+.modal-box td{{padding:8px 10px;border-bottom:1px solid #1e2535;color:#c8ccd8}}
+.modal-empty{{color:#8892a4;font-size:.85rem;padding:8px 0}}
+
 </style></head><body>
+
+<div id="modal-sem-atendimento" class="modal-overlay" onclick="fecharModalSemAtendimento(event)">
+  <div class="modal-box" onclick="event.stopPropagation()">
+    <button class="modal-close-btn" onclick="fecharModalSemAtendimento()">✕</button>
+    <h3 id="modal-sem-atendimento-titulo">Clientes Sem Atendimento</h3>
+    <div class="modal-sub">Não roteirizados — não entram na plotagem do mapa nem na contabilização de km/tempo.</div>
+    <div id="modal-sem-atendimento-body"></div>
+  </div>
+</div>
 
 <nav class="nav">
   <button class="nav-btn active" onclick="showPage('p1',this)">🚚 Análise de Rotas ({n})</button>
@@ -1274,6 +1405,32 @@ function showPage(id, btn) {{
   btn.classList.add('active');
 }}
 
+function abrirModalSemAtendimento(numero) {{
+  var dataEl = document.getElementById('sem-atendimento-' + numero);
+  var lista  = [];
+  try {{ lista = dataEl ? JSON.parse(dataEl.textContent) : []; }} catch (e) {{ lista = []; }}
+
+  document.getElementById('modal-sem-atendimento-titulo').textContent =
+    'Clientes Sem Atendimento — Rota ' + numero;
+
+  var body = document.getElementById('modal-sem-atendimento-body');
+  if (!lista.length) {{
+    body.innerHTML = '<div class="modal-empty">Nenhum cliente sem atendimento nesta rota.</div>';
+  }} else {{
+    var linhas = lista.map(function(c) {{
+      return '<tr><td>' + (c.cod || '') + '</td><td>' + (c.nome || '') + '</td><td>' + (c.cidade || '') + '</td></tr>';
+    }}).join('');
+    body.innerHTML =
+      '<table><thead><tr><th>Cód Cliente</th><th>Nome Fantasia</th><th>Cidade</th></tr></thead>' +
+      '<tbody>' + linhas + '</tbody></table>';
+  }}
+  document.getElementById('modal-sem-atendimento').classList.add('open');
+}}
+
+function fecharModalSemAtendimento(e) {{
+  document.getElementById('modal-sem-atendimento').classList.remove('open');
+}}
+
 function exportarExcel(containerId, nomeArquivo) {{
   var container = document.getElementById(containerId);
   if (!container) {{ alert('Dados nao encontrados.'); return; }}
@@ -1438,7 +1595,7 @@ def main():
                 if not fr.empty:
                     fat_rota = fr['Faturamento'].iloc[0]
 
-            df_otim, clientes_otim, df_pred, clientes_pred = analisar_rota(
+            df_otim, clientes_otim, df_pred, clientes_pred, clientes_sem_atendimento = analisar_rota(
                 df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data, usar_osrm
             )
             if df_otim is None or df_otim.empty:
@@ -1503,6 +1660,16 @@ def main():
                     f'<span class="legenda-dot">🟢 Início &nbsp;🔴 Término</span></div>',
                     unsafe_allow_html=True
                 )
+
+                if clientes_sem_atendimento:
+                    with st.expander(f"🚫 Sem Atendimento ({len(clientes_sem_atendimento)}) — não roteirizados"):
+                        st.dataframe(
+                            pd.DataFrame(clientes_sem_atendimento).rename(
+                                columns={'cod':'Cód Cliente','nome':'Nome Fantasia','cidade':'Cidade'}
+                            ),
+                            use_container_width=True, hide_index=True
+                        )
+
                 st.markdown("---")
 
             st.session_state.dados_exportar.append({
@@ -1518,6 +1685,7 @@ def main():
                 'mapa_otim': mapa_otim,   'mapa_pred':   mapa_pred,
                 'clientes_otim': clientes_otim,
                 'clientes_pred': clientes_pred,
+                'sem_atendimento': clientes_sem_atendimento,
             })
 
         prog.empty(); stat.empty()

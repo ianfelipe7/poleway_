@@ -1,6 +1,6 @@
 """
-PoleWay - ANALISADOR DE ROTAS (OSRM) v3.5
-Versão Sprint Agosto Finalizada
+PoleWay - ANALISADOR DE ROTAS (OSRM) v3.6
+Versão Sprint Outubro Finalizada - API key carto inserida. 
 """
 
 import pandas as pd
@@ -24,13 +24,15 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_sim.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_318.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
 ARQUIVO_PERNOITES         = os.path.join(_DIR, "pernoites.xlsx")
 COLUNA_ROTA               = "Rota"
 OSRM_BASE_URL             = "https://router.project-osrm.org"
+CARTO_API_KEY             = os.environ.get("CARTO_API_KEY", "cb1_2qvu_1_d6c5a6575386efc4aeecbc1d")
+CARTO_ESTILO              = "light_all"
 NOME_ARQUIVO_CLIENTES     = os.path.splitext(os.path.basename(ARQUIVO_CLIENTES))[0]
 ARQUIVOS_COM_VISITA_POLE  = {
     "rotas_processadas_308", "rotas_processadas_309",
@@ -690,14 +692,25 @@ def analisar_rota(df_rota, rota_num, vendor_home, df_fat_cidades, pernoites_data
     return df_otim, todos_clientes_otim, df_pred, todos_clientes_pred, clientes_sem_atendimento
 
 # ── Mapa
+def _novo_mapa(location, zoom_start):
+    """Cria o mapa com o basemap do CARTO usando a API key."""
+    m = folium.Map(location=location, zoom_start=zoom_start, tiles=None)
+    folium.TileLayer(
+        tiles=f"https://basemaps.cartocdn.com/rastertiles/{CARTO_ESTILO}/{{z}}/{{x}}/{{y}}.png?key={CARTO_API_KEY}",
+        attr='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+        name="CARTO",
+        max_zoom=20,
+    ).add_to(m)
+    return m
+
 def criar_mapa(clientes, vendor_home, usar_osrm=True):
     clientes = [c for c in clientes if not c.get('Quinzenal') and not c.get('SemAtendimento')]
     if not clientes:
-        return folium.Map(location=[-7.2, -39.3], zoom_start=9, tiles='CartoDB positron')
+        return _novo_mapa([-7.2, -39.3], 9)
 
     lats = [c['latitude'] for c in clientes]
     lons = [c['longitude'] for c in clientes]
-    m = folium.Map(location=[np.mean(lats), np.mean(lons)], zoom_start=10, tiles='CartoDB positron')
+    m = _novo_mapa([np.mean(lats), np.mean(lons)], 10)
 
     por_dia = {}
     for c in clientes:

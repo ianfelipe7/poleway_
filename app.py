@@ -1,6 +1,7 @@
 """
-PoleWay - ANALISADOR DE ROTAS (OSRM) v3.6
-Versão Sprint Outubro Finalizada - API key carto inserida. 
+PoleWay - ANALISADOR DE ROTAS (OSRM) v3.7
+Versão Sprint Dezembro - Manutenções de visualização de mapas.
+Mapas: Filtro por dia da semana + setas de sentido de visita (app e relatório HTML).
 """
 
 import pandas as pd
@@ -14,6 +15,9 @@ import os
 import json
 from datetime import datetime
 import polyline                              #type: ignore
+from folium.plugins import PolyLineTextPath  #type: ignore
+from branca.element import MacroElement      #type: ignore
+from jinja2 import Template                  #type: ignore
 
 # ── Configs
 st.set_page_config(
@@ -703,6 +707,97 @@ def _novo_mapa(location, zoom_start):
     ).add_to(m)
     return m
 
+class FiltroDiaControl(MacroElement):
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+        (function() {
+            var mapa   = {{ this._parent.get_name() }};
+            var grupos = {{ this.grupos_js }};
+            var cores  = {{ this.cores_js }};
+            var dias   = Object.keys(grupos);
+
+            var st = document.createElement('style');
+            st.innerHTML =
+              '.pw-filtro{background:#fff;padding:8px 10px;border-radius:8px;' +
+              'box-shadow:0 1px 6px rgba(0,0,0,.3);font-family:sans-serif;max-width:230px}' +
+              '.pw-filtro .pw-t{font-size:11px;font-weight:700;color:#444;margin-bottom:6px;' +
+              'text-transform:uppercase;letter-spacing:.05em}' +
+              '.pw-filtro .pw-b{display:flex;flex-wrap:wrap;gap:4px}' +
+              '.pw-filtro button{border:1px solid #ccc;background:#f5f5f5;color:#333;' +
+              'border-radius:12px;padding:2px 9px;font-size:12px;cursor:pointer;' +
+              'display:inline-flex;align-items:center;gap:4px}' +
+              '.pw-filtro button:hover{background:#e8e8e8}' +
+              '.pw-filtro button.pw-on{background:#222;color:#fff;border-color:#222}' +
+              '.pw-filtro .pw-d{width:8px;height:8px;border-radius:50%;display:inline-block}' +
+              '.pw-filtro .pw-n{font-size:10px;color:#777;margin-top:6px}';
+            document.head.appendChild(st);
+
+            var ctl = L.control({position: 'topright'});
+            ctl.onAdd = function() {
+                var div = L.DomUtil.create('div', 'pw-filtro');
+                L.DomEvent.disableClickPropagation(div);
+                L.DomEvent.disableScrollPropagation(div);
+                div.innerHTML = '<div class="pw-t">Filtrar por dia</div><div class="pw-b"></div>' +
+                                '<div class="pw-n">&#9658; setas = sentido da visita</div>';
+                var barra  = div.querySelector('.pw-b');
+                var botoes = {};
+
+                function atualizar(sel) {
+                    var limites = null;
+                    dias.forEach(function(d) {
+                        var ligado = (sel === null || sel === d);
+                        if (ligado && !mapa.hasLayer(grupos[d])) { mapa.addLayer(grupos[d]); }
+                        if (!ligado && mapa.hasLayer(grupos[d])) { mapa.removeLayer(grupos[d]); }
+                        if (ligado) {
+                            var gb = grupos[d].getBounds();
+                            if (gb && gb.isValid()) {
+                                limites = limites ? limites.extend(gb) : L.latLngBounds(gb.getSouthWest(), gb.getNorthEast());
+                            }
+                        }
+                    });
+                    if (limites && limites.isValid()) { mapa.fitBounds(limites, {padding: [30, 30]}); }
+                    Object.keys(botoes).forEach(function(k) {
+                        var ativo = (k === '__todos__') ? (sel === null) : (k === sel);
+                        botoes[k].className = ativo ? 'pw-on' : '';
+                    });
+                }
+
+                function criar(rotulo, chave, cor) {
+                    var b = document.createElement('button');
+                    b.type = 'button';
+                    b.innerHTML = (cor ? '<span class="pw-d" style="background:' + cor + '"></span>' : '') + rotulo;
+                    b.onclick = function() { atualizar(chave === '__todos__' ? null : chave); };
+                    botoes[chave] = b;
+                    barra.appendChild(b);
+                }
+
+                criar('Todos', '__todos__', null);
+                dias.forEach(function(d) { criar(d, d, cores[d]); });
+                botoes['__todos__'].className = 'pw-on';
+                return div;
+            };
+            ctl.addTo(mapa);
+        })();
+        {% endmacro %}
+    """)
+
+    def __init__(self, grupos, cores):
+        super().__init__()
+        self._name = 'FiltroDiaControl'
+        self.grupos_js = "{" + ", ".join(
+            f"{json.dumps(d)}: {g.get_name()}" for d, g in grupos.items()) + "}"
+        self.cores_js = json.dumps(cores)
+
+_SETA_TEXTO = "\u00a0" * 8 + "\u25ba" + "\u00a0" * 8
+
+def _add_setas(linha, cor, grupo):
+    PolyLineTextPath(
+        linha, _SETA_TEXTO, repeat=True, offset=0,
+        attributes={'fill': '#ffffff', 'stroke': cor, 'stroke-width': '1.2',
+                    'paint-order': 'stroke', 'font-size': '15', 'font-weight': 'bold',
+                    'dy': '5'},
+    ).add_to(grupo)
+
 def criar_mapa(clientes, vendor_home, usar_osrm=True):
     clientes = [c for c in clientes if not c.get('Quinzenal') and not c.get('SemAtendimento')]
     if not clientes:
@@ -716,22 +811,32 @@ def criar_mapa(clientes, vendor_home, usar_osrm=True):
     for c in clientes:
         por_dia.setdefault(c.get('cidade_display','?'), []).append(c)
 
-    marcados_ini, marcados_ter = set(), set()
+    # Dias na ordem da semana (Seg, Ter, ...) para os botões do filtro
+    dias_ordenados = sorted(por_dia.keys(), key=lambda d: ORDEM_INVERSA.get(d, 99))
 
-    for dia, lista in por_dia.items():
-        lista = sorted(lista, key=lambda x: x.get('ordem', 0))
+    marcados_ini, marcados_ter = set(), set()
+    grupos_dia, cores_dia = {}, {}
+
+    for dia in dias_ordenados:
+        lista = sorted(por_dia[dia], key=lambda x: x.get('ordem', 0))
         cor   = lista[0].get('cor', '#999')
         ini   = lista[0].get('inicio_dia')
         ter   = lista[0].get('termino_dia')
 
-        def add_linha(a, b, dash=None):
-            coords = obter_rota_osrm(a, b) if usar_osrm else None
+        grupo = folium.FeatureGroup(name=dia, show=True)
+        grupo.add_to(m)
+        grupos_dia[dia] = grupo
+        cores_dia[dia]  = cor
+
+        def add_linha(a, b, dash=None, cor=cor, grupo=grupo, usar=usar_osrm):
+            coords = obter_rota_osrm(a, b) if usar else None
             if coords and len(coords) > 1:
-                folium.PolyLine(coords, color=cor, weight=4 if dash else 5,
-                                opacity=0.85, dash_array=dash).add_to(m)
+                linha = folium.PolyLine(coords, color=cor, weight=4 if dash else 5,
+                                        opacity=0.85, dash_array=dash).add_to(grupo)
             else:
-                folium.PolyLine([list(a), list(b)], color=cor,
-                                weight=3, opacity=0.5, dash_array='6 8').add_to(m)
+                linha = folium.PolyLine([list(a), list(b)], color=cor,
+                                        weight=3, opacity=0.5, dash_array='6 8').add_to(grupo)
+            _add_setas(linha, cor, grupo)   # sentido: origem -> destino
 
         if ini:
             add_linha((ini[0], ini[1]), (lista[0]['latitude'], lista[0]['longitude']), dash='8 5')
@@ -746,7 +851,7 @@ def criar_mapa(clientes, vendor_home, usar_osrm=True):
                 popup=folium.Popup(f"<b>Início · {dia}</b><br>{ini[2] if len(ini)>2 else ''}", max_width=220),
                 tooltip=f"▶ Início {dia}",
                 icon=folium.Icon(color='green', icon='play', prefix='fa')
-            ).add_to(m)
+            ).add_to(grupo)
             marcados_ini.add(dia)
 
         for cli in lista:
@@ -761,16 +866,18 @@ def criar_mapa(clientes, vendor_home, usar_osrm=True):
                     max_width=250
                 ),
                 tooltip=f"{cli.get('ordem','')}. {cli.get('cod_cliente','')} — {dia}"
-            ).add_to(m)
+            ).add_to(grupo)
 
         if ter and dia not in marcados_ter:
             folium.Marker([ter[0], ter[1]],
                 popup=folium.Popup(f"<b>Término · {dia}</b><br>{ter[2] if len(ter)>2 else ''}", max_width=220),
                 tooltip=f"⏹ Término {dia}",
                 icon=folium.Icon(color='red', icon='stop', prefix='fa')
-            ).add_to(m)
+            ).add_to(grupo)
             marcados_ter.add(dia)
 
+    # Controle de filtro por dia
+    FiltroDiaControl(grupos_dia, cores_dia).add_to(m)
     return m
 
 def _montar_tabela_display(df_resultado):

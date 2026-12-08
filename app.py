@@ -1,7 +1,7 @@
 """
 PoleWay - ANALISADOR DE ROTAS (OSRM) v3.7
 Versão Sprint Dezembro - Manutenções de visualização de mapas.
-Mapas: Filtro por dia da semana + setas de sentido de visita (app e relatório HTML).
+Mapas: filtro por dia da semana + setas de sentido de visita (app e relatório HTML).
 """
 
 import pandas as pd
@@ -28,7 +28,7 @@ st.set_page_config(
 )
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
-ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_318.xlsx")
+ARQUIVO_CLIENTES          = os.path.join(_DIR, "rotas_processadas_328.xlsx")
 ARQUIVO_TEMPO_ATENDIMENTO = os.path.join(_DIR, "segmento.xlsx")
 ARQUIVO_VENDEDORES        = os.path.join(_DIR, "vendedores.xlsx")
 ARQUIVO_FATURAMENTO       = os.path.join(_DIR, "faturamento.xlsx")
@@ -708,6 +708,9 @@ def _novo_mapa(location, zoom_start):
     return m
 
 class FiltroDiaControl(MacroElement):
+    """Controle Leaflet com botões "Todos | Seg | Ter | ..." que exibe apenas
+    as rotas (linhas, setas e marcadores) do dia escolhido. Roda 100% no
+    navegador, portanto funciona tanto no st_folium quanto no relatório HTML."""
     _template = Template("""
         {% macro script(this, kwargs) %}
         (function() {
@@ -782,15 +785,20 @@ class FiltroDiaControl(MacroElement):
     """)
 
     def __init__(self, grupos, cores):
+        """grupos: {dia: FeatureGroup}   cores: {dia: '#hex'}"""
         super().__init__()
         self._name = 'FiltroDiaControl'
         self.grupos_js = "{" + ", ".join(
             f"{json.dumps(d)}: {g.get_name()}" for d, g in grupos.items()) + "}"
         self.cores_js = json.dumps(cores)
 
+
+# Texto repetido ao longo da linha: seta ► com espaços (nbsp) para espaçar
 _SETA_TEXTO = "\u00a0" * 8 + "\u25ba" + "\u00a0" * 8
 
 def _add_setas(linha, cor, grupo):
+    """Desenha setas ao longo da PolyLine, orientadas conforme a ordem dos pontos
+    (origem -> destino), ou seja, no sentido de visita."""
     PolyLineTextPath(
         linha, _SETA_TEXTO, repeat=True, offset=0,
         attributes={'fill': '#ffffff', 'stroke': cor, 'stroke-width': '1.2',
@@ -823,6 +831,7 @@ def criar_mapa(clientes, vendor_home, usar_osrm=True):
         ini   = lista[0].get('inicio_dia')
         ter   = lista[0].get('termino_dia')
 
+        # Tudo do dia (linhas, setas, marcadores) vai num FeatureGroup -> filtro por dia
         grupo = folium.FeatureGroup(name=dia, show=True)
         grupo.add_to(m)
         grupos_dia[dia] = grupo
@@ -876,7 +885,7 @@ def criar_mapa(clientes, vendor_home, usar_osrm=True):
             ).add_to(grupo)
             marcados_ter.add(dia)
 
-    # Controle de filtro por dia
+    # Controle de filtro por dia (adicionado por último, após os grupos existirem)
     FiltroDiaControl(grupos_dia, cores_dia).add_to(m)
     return m
 
@@ -907,6 +916,291 @@ def _montar_tabela_display(df_resultado):
     return df_tab, tot_cli, tot_km, tot_at, tot_dl, tot_tt, tot_fat
 
 # ── Relatório HTML
+_RELATORIO_CSS = r"""
+/* ═══════════ DESIGN TOKENS ═══════════ */
+:root{
+  --bg:#FAF6F1; --surface:#FFFFFF; --surface-2:#FBF8F4;
+  --border:#EDE4DA; --border-strong:#E0D4C6;
+  --text:#1D1B20; --text-2:#4A4852; --muted:#6B6975;
+  --primary:#F45C08; --primary-600:#C84504; --primary-700:#A93A03;
+  --primary-50:#FFF1E7; --primary-100:#FFDFCB;
+  --atual:#5B6987; --atual-50:#EEF1F7;
+  --green:#0E8A45; --green-50:#E8F6EE;
+  --red:#C9283A;   --red-50:#FDECEE;
+  --blue:#2458C4;  --blue-50:#EAF0FD;
+  --r-lg:20px; --r-md:14px; --r-sm:10px;
+  --sh-sm:0 1px 2px rgba(60,35,10,.05),0 1px 3px rgba(60,35,10,.04);
+  --sh-md:0 2px 4px rgba(60,35,10,.04),0 12px 32px rgba(60,35,10,.07);
+  --f-ui:'Inter','Segoe UI',system-ui,-apple-system,sans-serif;
+  --f-disp:'Poppins','Inter','Segoe UI',system-ui,sans-serif;
+  --sidebar:248px;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  font-family:var(--f-ui);font-size:15px;line-height:1.5;color:var(--text);
+  -webkit-font-smoothing:antialiased;
+  background:
+    radial-gradient(900px 520px at 88% -8%,rgba(244,92,8,.10),transparent 60%),
+    radial-gradient(700px 520px at 0% 100%,rgba(255,186,120,.20),transparent 60%),
+    var(--bg);
+  background-attachment:fixed;
+}
+:focus-visible{outline:3px solid rgba(244,92,8,.40);outline-offset:2px;border-radius:8px}
+.ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.9;
+  stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+
+/* ═══════════ NAVEGAÇÃO (sidebar desktop · tab bar mobile) ═══════════ */
+.nav{
+  position:fixed;left:0;top:0;bottom:0;width:var(--sidebar);z-index:99;
+  display:flex;flex-direction:column;padding:22px 14px 18px;
+  background:rgba(255,255,255,.88);backdrop-filter:blur(14px);
+  border-right:1px solid var(--border);
+}
+.nav-brand{display:flex;align-items:center;gap:12px;padding:2px 10px 22px}
+.nav-logo{
+  width:40px;height:40px;border-radius:12px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(135deg,#FF8A3D,#D94E05);box-shadow:0 6px 16px rgba(244,92,8,.35);
+}
+.nav-logo .ico{width:22px;height:22px}
+.nav-brand-t{font-family:var(--f-disp);font-weight:700;font-size:1.08rem;line-height:1.1}
+.nav-brand-s{font-size:.72rem;color:var(--muted);margin-top:2px}
+.nav-items{display:flex;flex-direction:column;gap:4px}
+.nav-btn{
+  display:flex;align-items:center;gap:12px;width:100%;min-height:46px;padding:10px 14px;
+  border:none;border-radius:12px;background:none;cursor:pointer;text-align:left;
+  font:500 .92rem var(--f-ui);color:var(--text-2);transition:background .18s,color .18s;
+}
+.nav-btn:hover{background:var(--surface-2);color:var(--text)}
+.nav-btn.active{background:var(--primary-50);color:var(--primary-600);font-weight:600}
+.nav-count{
+  margin-left:auto;font-size:.72rem;font-weight:600;min-width:24px;padding:2px 8px;
+  border-radius:999px;text-align:center;background:var(--surface-2);color:var(--muted);
+  border:1px solid var(--border);
+}
+.nav-btn.active .nav-count{background:#fff;color:var(--primary-600);border-color:var(--primary-100)}
+.nav-foot{margin-top:auto;padding:14px 10px 0;border-top:1px solid var(--border);
+  font-size:.72rem;color:var(--muted);line-height:1.5}
+
+.main{margin-left:var(--sidebar)}
+.page{display:none;padding:28px 36px 56px;max-width:1360px;margin:0 auto}
+.page.active{display:block;animation:fadeUp .28s ease both}
+@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+/* ═══════════ HERO ═══════════ */
+.hdr{
+  position:relative;overflow:hidden;isolation:isolate;color:#fff;border-radius:24px;
+  padding:34px 40px;margin-bottom:26px;box-shadow:var(--sh-md);
+  background:linear-gradient(115deg,#B13A05 0%,#D4500A 52%,#F0781A 100%);
+}
+.hdr::before{content:"";position:absolute;z-index:-1;right:-70px;top:-90px;width:340px;height:340px;
+  border-radius:50%;border:40px solid rgba(255,196,90,.34)}
+.hdr::after{content:"";position:absolute;z-index:-1;right:150px;bottom:-150px;width:310px;height:310px;
+  border-radius:50%;background:radial-gradient(circle at 30% 30%,rgba(255,255,255,.24),rgba(255,255,255,0) 70%)}
+.hdr h1{font-family:var(--f-disp);font-size:clamp(1.4rem,2.3vw,1.95rem);font-weight:700;
+  letter-spacing:-.01em;line-height:1.2}
+.hdr small{display:block;margin-top:8px;font-size:.87rem;opacity:.96;max-width:64ch}
+
+/* ═══════════ KPIs ═══════════ */
+.kpis-g{display:grid;grid-template-columns:repeat(auto-fit,minmax(172px,1fr));gap:14px;margin-bottom:30px}
+.kpi{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);
+  padding:16px 18px;box-shadow:var(--sh-sm);text-align:left}
+.kpi .v{font-family:var(--f-disp);font-size:1.45rem;font-weight:600;letter-spacing:-.01em;
+  color:var(--text);font-variant-numeric:tabular-nums;line-height:1.25}
+.kpi .l{font-size:.7rem;font-weight:500;color:var(--muted);text-transform:uppercase;
+  letter-spacing:.06em;margin-top:4px}
+.kpi.green .v{color:var(--green)} .kpi.blue .v{color:var(--primary-600)} .kpi.amber .v{color:var(--atual)}
+.section-title{font-family:var(--f-disp);font-size:1.05rem;font-weight:600;margin:34px 0 14px}
+
+/* ═══════════ CARD DE ROTA ═══════════ */
+.rota-sec{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);
+  margin-bottom:24px;overflow:hidden;box-shadow:var(--sh-md)}
+.rota-hdr{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:18px 26px;
+  border-bottom:1px solid var(--border);
+  background:linear-gradient(90deg,var(--primary-50),rgba(255,241,231,0) 70%)}
+.rota-badge{font-family:var(--f-disp);font-size:.72rem;font-weight:600;letter-spacing:.07em;
+  text-transform:uppercase;color:var(--primary-600);background:#fff;
+  border:1px solid var(--primary-100);padding:4px 11px;border-radius:999px}
+.rota-nome{font-family:var(--f-disp);font-weight:600;font-size:1.03rem}
+.rota-meta{margin-left:auto;font-weight:600;font-size:.9rem;color:var(--text-2);
+  font-variant-numeric:tabular-nums}
+.rota-body{padding:22px 26px 26px}
+.acoes{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap;margin-bottom:20px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px;margin-bottom:8px}
+.kpis .kpi{background:var(--surface-2);box-shadow:none;border-color:transparent;padding:13px 15px}
+.kpis .kpi .v{font-size:1.08rem}
+.kpis .kpi .l{font-size:.66rem}
+
+.cen-title{display:flex;align-items:center;gap:10px;font-family:var(--f-disp);
+  font-size:.95rem;font-weight:600;margin:24px 0 10px}
+.cen-dot{width:10px;height:10px;border-radius:50%;flex-shrink:0;display:inline-block}
+.cen-dot.otim{background:var(--primary)} .cen-dot.atual{background:var(--atual)}
+
+/* ═══════════ BOTÕES ═══════════ */
+.sem-atend-btn,.detalhar-btn,.pdf-btn,.xlsx-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;
+  padding:0 16px;border-radius:12px;cursor:pointer;font:600 .82rem var(--f-ui);
+  background:var(--surface);color:var(--text);border:1px solid var(--border-strong);
+  transition:background .18s,border-color .18s,box-shadow .18s,transform .1s;
+}
+.sem-atend-btn:hover,.pdf-btn:hover,.xlsx-btn:hover{background:var(--surface-2);border-color:#D2C2B0;box-shadow:var(--sh-sm)}
+.detalhar-btn{background:var(--primary-600);border-color:var(--primary-600);color:#fff;
+  box-shadow:0 4px 12px rgba(200,69,4,.28)}
+.detalhar-btn:hover{background:var(--primary-700);border-color:var(--primary-700)}
+.sem-atend-btn:active,.detalhar-btn:active,.pdf-btn:active,.xlsx-btn:active{transform:scale(.98)}
+.sem-atend-btn .ico,.detalhar-btn .ico,.xlsx-btn .ico{width:16px;height:16px}
+.pdf-btn::before{content:"";width:16px;height:16px;flex-shrink:0;background:no-repeat center/contain
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234A4852' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3v12m0 0-4-4m4 4 4-4M4 21h16'/%3E%3C/svg%3E")}
+.pdf-btn:disabled{opacity:.6;cursor:wait}
+
+/* ═══════════ TABELAS ═══════════ */
+.tbl-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--r-md);background:#fff}
+table{width:100%;border-collapse:collapse;font-size:.83rem;font-variant-numeric:tabular-nums}
+th{background:var(--surface-2);color:var(--muted);padding:11px 14px;text-align:left;
+  font-size:.68rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
+  white-space:nowrap;border-bottom:1px solid var(--border)}
+td{padding:11px 14px;border-bottom:1px solid #F3EDE6;color:var(--text-2)}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:#FFFAF5}
+tr.tot td{background:var(--primary-50);color:var(--primary-700);font-weight:700;border-bottom:none}
+tr.tot:hover td{background:var(--primary-50)}
+tr.row-quinzenal td{background:var(--blue-50)}
+tr.row-quinzenal:hover td{background:#DDE8FC}
+tr.row-sematend td{background:#F3F3F5}
+tr.row-sematend:hover td{background:#E9E9ED}
+.ord-chip{display:inline-grid;place-items:center;min-width:30px;height:26px;padding:0 8px;
+  border-radius:999px;font-weight:700;font-size:.78rem;color:var(--text);
+  background:#F3EDE6;border:1px solid var(--border-strong)}
+@supports (background:color-mix(in srgb,red 10%,white)){
+  .ord-chip{background:color-mix(in srgb,var(--c) 18%,white);
+    border-color:color-mix(in srgb,var(--c) 60%,white)}
+}
+.dia-hdr{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.dia-dot{width:12px;height:12px;border-radius:50%;flex-shrink:0;display:inline-block}
+.dia-nome{font-family:var(--f-disp);font-weight:600;font-size:.93rem}
+.dia-count{font-size:.76rem;color:var(--muted)}
+
+/* ═══════════ MAPAS ═══════════ */
+.mapa-details{margin:14px 0 6px;border:1px solid var(--border);border-radius:var(--r-md);
+  overflow:hidden;background:#fff}
+.mapa-details summary{display:flex;align-items:center;gap:10px;min-height:46px;padding:12px 16px;
+  cursor:pointer;list-style:none;font-size:.85rem;font-weight:600;color:var(--text-2);
+  transition:background .18s,color .18s}
+.mapa-details summary::-webkit-details-marker{display:none}
+.mapa-details summary:hover{background:var(--surface-2);color:var(--text)}
+.mapa-details summary .ico{width:18px;height:18px;color:var(--primary-600)}
+.mapa-details summary::after{content:"";margin-left:auto;width:8px;height:8px;
+  border-right:2px solid currentColor;border-bottom:2px solid currentColor;
+  transform:rotate(45deg) translateY(-2px);transition:transform .2s}
+.mapa-details[open] summary{color:var(--primary-600);border-bottom:1px solid var(--border);background:var(--primary-50)}
+.mapa-details[open] summary::after{transform:rotate(-135deg) translateY(-2px)}
+.mapa-wrap{height:380px;overflow:hidden}
+.mapa-wrap iframe{width:100%;height:100%;border:none}
+.mapa-wrap > div{height:100%}
+.mapa-wrap > div > div{height:100% !important;padding-bottom:0 !important}
+.mapa-details .mapa-wrap{height:min(560px,72vh)}
+
+.leg{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:18px;padding-top:16px;
+  border-top:1px solid var(--border);font-size:.77rem;color:var(--text-2)}
+.leg::before{content:"Legenda";font-size:.68rem;font-weight:600;text-transform:uppercase;
+  letter-spacing:.06em;color:var(--muted);margin-right:4px}
+.ldot{display:inline-flex;align-items:center;gap:7px;padding:4px 11px;border-radius:999px;
+  background:var(--surface-2);border:1px solid var(--border);font-weight:500}
+.ldot-c{width:10px;height:10px;border-radius:50%;display:inline-block;flex-shrink:0}
+.mk{width:10px;height:10px;border-radius:3px;display:inline-block}
+.mk.ini{background:#2E9E4F} .mk.fim{background:#D63A3A}
+
+/* ═══════════ BADGES ═══════════ */
+.badge-quinzenal,.badge-sematend{display:inline-block;border-radius:999px;padding:3px 11px;
+  font-size:.68rem;font-weight:700;letter-spacing:.02em;white-space:nowrap}
+.badge-quinzenal{background:var(--blue-50);color:var(--blue);border:1px solid #C4D5F7}
+.badge-sematend{background:#EFEFF2;color:#52525C;border:1px solid #DADADF}
+
+/* ═══════════ COMPARATIVO ═══════════ */
+.comp-grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:30px}
+.comp-panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);
+  padding:24px 26px;box-shadow:var(--sh-sm)}
+.comp-panel-title{font-family:var(--f-disp);font-size:.96rem;font-weight:600;margin-bottom:20px}
+.bar-group{margin-bottom:22px} .bar-group:last-child{margin-bottom:0}
+.bar-label{font-size:.84rem;font-weight:600;margin-bottom:8px}
+.bar-row{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.bar-tag{font-size:.7rem;font-weight:600;width:56px;flex-shrink:0;text-align:right}
+.bar-tag.pred{color:var(--atual)} .bar-tag.otim{color:var(--primary-600)}
+.bar-track{flex:1;height:10px;background:#F3EDE6;border-radius:999px;overflow:hidden}
+.bar-fill{height:100%;border-radius:999px;transform-origin:left;animation:grow .7s ease both}
+@keyframes grow{from{transform:scaleX(0)}}
+.bar-fill.pred-fill{background:linear-gradient(90deg,#A9B4CC,#7D8BAA)}
+.bar-fill.otim-fill{background:linear-gradient(90deg,#FF8A3D,#F45C08)}
+.bar-val{font-size:.78rem;font-weight:500;color:var(--text-2);width:66px;flex-shrink:0;
+  font-variant-numeric:tabular-nums}
+.bar-delta{font-size:.76rem;margin:2px 0 0 66px;font-weight:600}
+.scatter-wrap{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);
+  padding:20px;margin-bottom:24px}
+.summary-table tr.footer td{background:var(--green-50);color:var(--green);font-weight:700;border-bottom:none}
+.summary-table tfoot tr.footer:hover td{background:var(--green-50)}
+
+/* ═══════════ FILTRO DE CENÁRIO (segmented control) ═══════════ */
+.ov-filtro{display:flex;gap:12px;align-items:center;margin-bottom:24px;flex-wrap:wrap}
+.ov-filtro-label{font-size:.72rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.07em}
+.seg{display:inline-flex;gap:4px;padding:4px;border-radius:14px;background:#F1EAE2}
+.modal-cenario-toggle{margin-bottom:16px}
+.filtro-btn{display:inline-flex;align-items:center;gap:8px;min-height:36px;padding:0 16px;border:none;
+  border-radius:10px;background:transparent;color:var(--text-2);font:600 .8rem var(--f-ui);
+  cursor:pointer;transition:background .18s,color .18s,box-shadow .18s}
+.filtro-btn:hover{color:var(--text)}
+.filtro-btn.active{background:#fff;color:var(--primary-600);box-shadow:var(--sh-sm)}
+
+/* ═══════════ MODAIS ═══════════ */
+.modal-overlay{display:none;position:fixed;inset:0;z-index:1000;align-items:center;justify-content:center;
+  padding:20px;background:rgba(29,20,12,.48);backdrop-filter:blur(4px)}
+.modal-overlay.open{display:flex;animation:fade .18s ease}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+.modal-box{background:#fff;border-radius:24px;max-width:660px;width:100%;max-height:84vh;overflow:auto;
+  padding:26px 28px;box-shadow:0 24px 70px rgba(40,20,5,.30);animation:pop .22s ease both}
+.modal-box.modal-wide{max-width:1400px;width:96vw;max-height:92vh}
+.modal-box h3{font-family:var(--f-disp);font-size:1.1rem;font-weight:600;margin:2px 0 4px;padding-right:44px}
+.modal-box .modal-sub{color:var(--muted);font-size:.8rem;margin-bottom:18px}
+.modal-close-btn{float:right;display:grid;place-items:center;width:36px;height:36px;border-radius:50%;
+  border:1px solid var(--border);background:#fff;color:var(--text-2);cursor:pointer;
+  transition:background .18s,color .18s}
+.modal-close-btn:hover{background:var(--surface-2);color:var(--text)}
+.modal-close-btn .ico{width:16px;height:16px}
+.modal-empty{color:var(--muted);font-size:.88rem;padding:10px 0}
+
+.foot{text-align:center;color:var(--muted);font-size:.76rem;margin-top:40px}
+
+/* ═══════════ RESPONSIVO ═══════════ */
+@media(max-width:900px){
+  .comp-grid{grid-template-columns:1fr}
+  .nav{top:auto;width:100%;flex-direction:row;padding:6px 8px calc(6px + env(safe-area-inset-bottom));
+    border-right:none;border-top:1px solid var(--border)}
+  .nav-brand,.nav-foot{display:none}
+  .nav-items{flex-direction:row;width:100%;gap:4px}
+  .nav-btn{flex:1;flex-direction:column;justify-content:center;gap:3px;min-height:54px;padding:6px 4px;
+    font-size:.68rem;text-align:center}
+  .nav-count{display:none}
+  .main{margin-left:0}
+  .page{padding:16px 16px 100px}
+  .hdr{padding:24px 22px;border-radius:20px}
+  .rota-hdr,.rota-body{padding-left:18px;padding-right:18px}
+  .acoes{justify-content:stretch}
+  .acoes > button{flex:1 1 auto;white-space:nowrap}
+  .modal-box{padding:22px 18px;border-radius:20px}
+}
+
+@media(prefers-reduced-motion:reduce){
+  *{animation:none !important;transition:none !important;scroll-behavior:auto !important}
+}
+@media print{
+  body{background:#fff}
+  .nav{display:none} .main{margin:0} .page{padding:0}
+  .rota-sec,.kpi,.comp-panel{box-shadow:none;break-inside:avoid}
+  .hdr,.rota-hdr,.tot td,.bar-fill{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .acoes{display:none}
+}
+"""
+
 def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
     data_geracao = datetime.now().strftime("%d/%m/%Y %H:%M")
     n = len(dados_rotas)
@@ -993,8 +1287,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
             return out
 
         legenda_html = ''.join(
-            f'<span class="ldot"><span style="background:{r["cor"]};width:10px;height:10px;'
-            f'border-radius:50%;display:inline-block;margin-right:5px"></span>{r["Dia"]}</span>'
+            f'<span class="ldot"><span class="ldot-c" style="background:{r["cor"]}"></span>{r["Dia"]}</span>'
             for _, r in rota['resultado_otim'].iterrows() if r['Clientes'] > 0
         )
 
@@ -1002,16 +1295,18 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         <div class="rota-sec">
           <script type="application/json" id="pdf-data-{rota['numero']}">{pdf_data_json}</script>
           <script type="application/json" id="sem-atendimento-{rota['numero']}">{sem_atendimento_json}</script>
-          <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
+          <div class="rota-hdr">
+            <span class="rota-badge">Rota {rota['numero']}</span>
+            <span class="rota-nome">{rota['vendedor']}</span>
             <span class="rota-meta">{formatar_moeda(rota.get('fat_rota',0))}</span>
           </div>
           <div class="rota-body">
-            <div style="display:flex;justify-content:flex-end;gap:10px;margin-bottom:12px">
+            <div class="acoes">
               <button class="sem-atend-btn" onclick="abrirModalSemAtendimento({rota['numero']})">
-                🚫 Sem Atendimento ({len(lista_sem_atendimento)})
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg>Sem Atendimento ({len(lista_sem_atendimento)})
               </button>
               <button class="detalhar-btn" onclick="abrirModalDetalharRota({rota['numero']})">
-                🎯 Detalhar Rota
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/></svg>Detalhar Rota
               </button>
               <button class="pdf-btn" onclick="exportarPDFRotaAtual({rota['numero']})">
                 Exportar PDF - Cenario Atual
@@ -1025,24 +1320,26 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
               <div class="kpi"><div class="v">{minutos_para_hhmm(rota['total_desloc_pred'])}</div><div class="l">Desloc. Atual</div></div>
               <div class="kpi"><div class="v">{formatar_moeda(rota.get('fat_rota',0))}</div><div class="l">Faturamento</div></div>
             </div>
-            <h4 style="color:#F45C08;margin:12px 0 6px">🟠 Cenário Otimizado </h4>
+            <h4 class="cen-title"><span class="cen-dot otim"></span>Cenário Otimizado</h4>
             <div class="tbl-wrap"><table>
               <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
                 <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th>
               </tr></thead>
               <tbody>{_linhas_tab(rota['tabela_otim'])}</tbody>
             </table></div>
-            {f'<details class="mapa-details"><summary>🗺️ Ver mapa — Cenário Otimizado</summary>{mapa_html_otim}</details>' if mapa_html_otim else ''}
-            <h4 style="color:#f39c12;margin:14px 0 6px">🟡 Cenário Atual </h4>
+            {f'<details class="mapa-details"><summary><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14"/></svg>Ver mapa — Cenário Otimizado</summary>{mapa_html_otim}</details>' if mapa_html_otim else ''}
+            <h4 class="cen-title"><span class="cen-dot atual"></span>Cenário Atual</h4>
             <div class="tbl-wrap"><table>
               <thead><tr><th>Dia</th><th>Início</th><th>Término</th>
                 <th>Cli.</th><th>KM</th><th>Atend.</th><th>Desloc.</th><th>Total</th>
               </tr></thead>
               <tbody>{_linhas_tab(rota['tabela_pred'])}</tbody>
             </table></div>
-            {f'<details class="mapa-details"><summary>🗺️ Ver mapa — Cenário Atual</summary>{mapa_html_pred}</details>' if mapa_html_pred else ''}
+            {f'<details class="mapa-details"><summary><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14"/></svg>Ver mapa — Cenário Atual</summary>{mapa_html_pred}</details>' if mapa_html_pred else ''}
             <div class="leg">{legenda_html}
-              <span class="ldot">🟢 Início &nbsp;🔴 Término</span>
+              <span class="ldot"><i class="mk ini"></i>Início</span>
+              <span class="ldot"><i class="mk fim"></i>Término</span>
+              <span class="ldot">&#9658; Sentido da visita</span>
             </div>
           </div>
         </div>"""
@@ -1054,7 +1351,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         pct_o  = val_otim / max_v * 100
         ganho  = val_pred - val_otim
         sinal  = f"+{ganho:.1f}" if ganho >= 0 else f"{ganho:.1f}"
-        cor_g  = '#2ecc71' if ganho >= 0 else '#e74c3c'
+        cor_g  = 'var(--green)' if ganho >= 0 else 'var(--red)'
         if unit == 'min':
             lp = minutos_para_hhmm(val_pred)
             lo = minutos_para_hhmm(val_otim)
@@ -1092,8 +1389,8 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
         ganho_dl = rota['total_desloc_pred'] - rota['total_desloc_otim']
         pct_km   = (ganho_km / rota['total_km_pred']    * 100) if rota['total_km_pred']    > 0 else 0
         pct_dl   = (ganho_dl / rota['total_desloc_pred'] * 100) if rota['total_desloc_pred'] > 0 else 0
-        cor_km   = '#2ecc71' if ganho_km >= 0 else '#e74c3c'
-        cor_dl   = '#2ecc71' if ganho_dl >= 0 else '#e74c3c'
+        cor_km   = 'var(--green)' if ganho_km >= 0 else 'var(--red)'
+        cor_dl   = 'var(--green)' if ganho_dl >= 0 else 'var(--red)'
 
         rows_p2_detail += f"""
         <tr>
@@ -1138,7 +1435,7 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
                     f"<td>{rota['numero']}</td>"
                     f"<td>{ORDEM_INVERSA.get(dia, dia)}</td>"
                     f"<td>{c.get('cod_cliente','')}</td>"
-                    f"<td style='text-align:center;font-weight:700;color:{cor}'>{c.get('ordem','')}</td>"
+                    f"<td style='text-align:center'><span class='ord-chip' style='--c:{cor}'>{c.get('ordem','')}</span></td>"
                     f"<td>{c.get('razao_social','')}</td>"
                     f"<td>{c.get('nome_cliente','')}</td>"
                     f"<td>{c.get('Cidade', c.get('cidade_display',''))}</td>"
@@ -1147,11 +1444,11 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
                     f"</tr>"
                 )
             tabelas_dia += f"""
-            <div style="margin-bottom:20px">
-              <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
-                <span style="width:12px;height:12px;border-radius:50%;background:{cor};display:inline-block;flex-shrink:0"></span>
-                <span style="font-weight:600;color:#f0f2f8;font-size:.9rem">{dia}</span>
-                <span style="font-size:.75rem;color:#8892a4">{len(lista)} clientes</span>
+            <div class="dia-grupo" style="margin-bottom:24px">
+              <div class="dia-hdr">
+                <span class="dia-dot" style="background:{cor}"></span>
+                <span class="dia-nome">{dia}</span>
+                <span class="dia-count">{len(lista)} clientes</span>
               </div>
               <div class="tbl-wrap"><table>
                 <thead><tr>
@@ -1177,14 +1474,16 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
 
         rows_p3 += f"""
         <div class="rota-sec">
-          <div class="rota-hdr">Rota {rota['numero']} — {rota['vendedor']}
+          <div class="rota-hdr">
+            <span class="rota-badge">Rota {rota['numero']}</span>
+            <span class="rota-nome">{rota['vendedor']}</span>
             <span class="rota-meta">{rota['total_clientes']} clientes</span>
           </div>
           <div class="rota-body">
-            <div style="display:flex;justify-content:flex-end;margin-bottom:14px">
+            <div class="acoes">
               <button class="xlsx-btn" onclick="exportarExcel('tbl-rota-{rota['numero']}',
                 'Rota_{rota['numero']}_{rota['vendedor'].replace(' ','_')}')">
-                ⬇️ Exportar Excel
+                <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 21h16"/></svg>Exportar Excel
               </button>
             </div>
             <div id="tbl-rota-{rota['numero']}">
@@ -1196,190 +1495,18 @@ def gerar_html_relatorio(dados_rotas, incluir_mapas=True):
 
     html = f"""<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PoleWay · Relatório Comparativo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{font-family:'Segoe UI',sans-serif;background:#0f1117;color:#e8eaf0}}
-
-/* ── NAV ── */
-.nav{{display:flex;align-items:center;background:#161b27;border-bottom:2px solid #1e2535;position:sticky;top:0;z-index:99}}
-.nav-logo{{display:flex;align-items:center;padding:0 20px;flex-shrink:0;border-right:1px solid #1e2535;height:52px}}
-.nav-logo img{{height:24px;width:auto;display:block}}
-.nav-btn{{flex:1;padding:14px 20px;text-align:center;cursor:pointer;font-weight:600;
-  font-size:.85rem;color:#8892a4;border:none;background:none;letter-spacing:.06em;
-  text-transform:uppercase;transition:all .2s;border-bottom:3px solid transparent}}
-.nav-btn.active{{color:#fff;border-bottom-color:#c0392b}}
-.nav-btn:hover{{color:#fff}}
-.page{{display:none;padding:24px}}
-.page.active{{display:block}}
-
-/* ── COMMON ── */
-.hdr{{background:linear-gradient(120deg,#c0392b,#e55a1f);padding:24px 32px;border-radius:10px;margin-bottom:24px}}
-.hdr h1{{font-size:1.5rem;font-weight:700}} .hdr small{{opacity:.8;font-size:.85rem}}
-.kpis-g{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:24px}}
-.kpi{{background:#161b27;border:1px solid #1e2535;border-radius:8px;padding:14px;text-align:center}}
-.kpi .v{{font-size:1.4rem;font-weight:700;color:#fff}}
-.kpi .l{{font-size:.7rem;color:#8892a4;text-transform:uppercase;letter-spacing:.06em;margin-top:2px}}
-.kpi.green .v{{color:#2ecc71}} .kpi.blue .v{{color:#F45C08}} .kpi.amber .v{{color:#f39c12}}
-.section-title{{font-size:1.05rem;font-weight:600;color:#f0f2f8;margin:24px 0 12px;
-  padding-bottom:8px;border-bottom:1px solid #1e2535}}
-
-/* ── ROTA CARDS ── */
-.rota-sec{{background:#161b27;border:1px solid #1e2535;border-radius:10px;margin-bottom:20px;overflow:hidden}}
-.rota-hdr{{background:linear-gradient(100deg,#1e0a0a,#1e1208);border-left:3px solid #c0392b;
-  padding:12px 20px;font-weight:600;font-size:.95rem}}
-.rota-meta{{float:right;font-weight:400;font-size:.8rem;color:#8892a4}}
-.rota-body{{padding:18px}}
-.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-bottom:16px}}
-.layout{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}
-.mapa-wrap{{height:380px;border-radius:8px;overflow:hidden;border:1px solid #1e2535}}
-.mapa-wrap iframe{{width:100%;height:100%;border:none}}
-.tbl-wrap{{overflow-x:auto}}
-.leg{{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;
-  padding-top:12px;border-top:1px solid #1e2535;font-size:.76rem;color:#8892a4}}
-.ldot{{display:inline-flex;align-items:center;gap:5px}}
-table{{width:100%;border-collapse:collapse;font-size:.77rem}}
-th{{background:#1e2535;color:#8892a4;padding:8px 10px;text-align:left;
-  font-size:.69rem;text-transform:uppercase;letter-spacing:.05em}}
-td{{padding:8px 10px;border-bottom:1px solid #1e2535;color:#c8ccd8}}
-tr.tot td{{background:#2a1e0a;color:#f5c842;font-weight:600;border:none}}
-tr:hover td{{background:#1a2030}}
-tr.row-quinzenal td{{background:rgba(52,152,219,.07)}}
-tr.row-quinzenal:hover td{{background:rgba(52,152,219,.14)}}
-tr.row-sematend td{{background:rgba(107,114,128,.08)}}
-tr.row-sematend:hover td{{background:rgba(107,114,128,.16)}}
-
-/* ── COMPARAÇÃO ── */
-.comp-grid{{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-bottom:24px}}
-.comp-panel{{background:#161b27;border:1px solid #1e2535;border-radius:10px;padding:20px}}
-.comp-panel-title{{font-size:.8rem;color:#8892a4;text-transform:uppercase;letter-spacing:.1em;margin-bottom:16px}}
-.bar-group{{margin-bottom:20px}}
-.bar-label{{font-size:.82rem;color:#c8ccd8;margin-bottom:6px;font-weight:500}}
-.bar-row{{display:flex;align-items:center;gap:8px;margin-bottom:4px}}
-.bar-tag{{font-size:.65rem;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
-  width:56px;flex-shrink:0;text-align:right;padding-right:4px}}
-.bar-tag.pred{{color:#f39c12}} .bar-tag.otim{{color:#F45C08}}
-.bar-track{{flex:1;height:14px;background:#1e2535;border-radius:4px;overflow:hidden}}
-.bar-fill{{height:100%;border-radius:4px;transition:width .6s ease}}
-.bar-fill.pred-fill{{background:linear-gradient(90deg,#f39c12,#e67e22)}}
-.bar-fill.otim-fill{{background:linear-gradient(90deg,#F45C08,#C24606)}}
-.bar-val{{font-size:.75rem;color:#8892a4;width:62px;flex-shrink:0}}
-.bar-delta{{font-size:.74rem;margin-top:2px;margin-left:64px;font-weight:600}}
-.scatter-wrap{{background:#161b27;border:1px solid #1e2535;border-radius:10px;
-  padding:20px;margin-bottom:24px}}
-.summary-table{{width:100%;border-collapse:collapse;font-size:.77rem}}
-.summary-table th{{background:#1e2535;color:#8892a4;padding:9px 12px;text-align:left;
-  font-size:.68rem;text-transform:uppercase;letter-spacing:.05em}}
-.summary-table td{{padding:9px 12px;border-bottom:1px solid #1e2535;color:#c8ccd8}}
-.summary-table tr:hover td{{background:#1a2030}}
-.summary-table tr.footer td{{background:#1e2a1e;color:#2ecc71;font-weight:700}}
-
-@media(max-width:860px){{.layout,.comp-grid{{grid-template-columns:1fr}}}}
-@media print{{body{{background:#fff;color:#000}}
-  .rota-hdr,.hdr{{-webkit-print-color-adjust:exact;print-color-adjust:exact}}}}
-
-/* ── MAPA EXPANDER ── */
-.mapa-details{{margin-top:12px;border:1px solid #1e2535;border-radius:8px;overflow:hidden}}
-.mapa-details summary{{
-  padding:10px 16px;cursor:pointer;font-size:.82rem;font-weight:600;
-  color:#8892a4;background:#1a2030;list-style:none;
-  display:flex;align-items:center;gap:8px;
-  transition:background .2s,color .2s;
-}}
-.mapa-details summary:hover{{background:#1e2535;color:#e8eaf0}}
-.mapa-details[open] summary{{color:#e8eaf0;background:#1e2535;border-bottom:1px solid #1e2535}}
-.mapa-details summary::after{{content:"▼";margin-left:auto;font-size:.65rem;transition:transform .2s}}
-.mapa-details[open] summary::after{{transform:rotate(180deg)}}
-.mapa-details .mapa-wrap{{height:420px;border-radius:0;border:none}}
-
-/* ── XLSX BUTTON ── */
-.xlsx-btn{{
-  background:linear-gradient(135deg,#1a6b35,#27ae60);
-  color:#fff;border:none;border-radius:6px;padding:8px 18px;
-  font-size:.8rem;font-weight:600;cursor:pointer;
-  letter-spacing:.04em;transition:opacity .2s;
-}}
-.xlsx-btn:hover{{opacity:.85}}
-
-/* ── PDF BUTTON ── */
-.pdf-btn{{
-  background:linear-gradient(135deg,#a52a1f,#c0392b);
-  color:#fff;border:none;border-radius:6px;padding:8px 18px;
-  font-size:.8rem;font-weight:600;cursor:pointer;
-  letter-spacing:.04em;transition:opacity .2s;
-}}
-.pdf-btn:hover{{opacity:.85}}
-.pdf-btn:disabled{{opacity:.5;cursor:wait}}
-
-/* ── SEM ATENDIMENTO BUTTON + MODAL ── */
-.sem-atend-btn{{
-  background:linear-gradient(135deg,#4a4f5e,#6b7280);
-  color:#fff;border:none;border-radius:6px;padding:8px 18px;
-  font-size:.8rem;font-weight:600;cursor:pointer;
-  letter-spacing:.04em;transition:opacity .2s;
-}}
-.sem-atend-btn:hover{{opacity:.85}}
-.modal-overlay{{
-  display:none;position:fixed;inset:0;background:rgba(6,8,14,.72);
-  z-index:1000;align-items:center;justify-content:center;padding:20px;
-}}
-.modal-overlay.open{{display:flex}}
-.modal-box{{
-  background:#161b27;border:1px solid #1e2535;border-radius:10px;
-  max-width:640px;width:100%;max-height:80vh;overflow:auto;
-  padding:22px 24px;box-shadow:0 10px 40px rgba(0,0,0,.5);
-}}
-.modal-box h3{{margin:0 0 4px;color:#f0f2f8;font-size:1.02rem}}
-.modal-box .modal-sub{{color:#8892a4;font-size:.78rem;margin-bottom:14px}}
-.modal-close-btn{{
-  float:right;background:none;border:none;color:#8892a4;font-size:1.1rem;
-  cursor:pointer;line-height:1;
-}}
-.modal-close-btn:hover{{color:#e8eaf0}}
-.modal-box table{{width:100%;border-collapse:collapse;font-size:.8rem}}
-.modal-box th{{background:#1e2535;color:#8892a4;padding:8px 10px;text-align:left;
-  font-size:.68rem;text-transform:uppercase;letter-spacing:.05em}}
-.modal-box td{{padding:8px 10px;border-bottom:1px solid #1e2535;color:#c8ccd8}}
-.modal-empty{{color:#8892a4;font-size:.85rem;padding:8px 0}}
-.modal-box.modal-wide{{max-width:1400px;width:96vw;max-height:92vh}}
-
-/* ── BADGES ── */
-.badge-quinzenal{{
-  display:inline-block;background:rgba(52,152,219,.15);color:#3498db;
-  border:1px solid rgba(52,152,219,.4);border-radius:20px;padding:2px 10px;
-  font-size:.68rem;font-weight:700;letter-spacing:.03em;white-space:nowrap;
-}}
-.badge-sematend{{
-  display:inline-block;background:rgba(107,114,128,.18);color:#9aa0ac;
-  border:1px solid rgba(107,114,128,.4);border-radius:20px;padding:2px 10px;
-  font-size:.68rem;font-weight:700;letter-spacing:.03em;white-space:nowrap;
-}}
-
-/* ── DETALHAR ROTA BUTTON ── */
-.detalhar-btn{{
-  background:linear-gradient(135deg,#1a5276,#2e86c1);
-  color:#fff;border:none;border-radius:6px;padding:8px 18px;
-  font-size:.8rem;font-weight:600;cursor:pointer;
-  letter-spacing:.04em;transition:opacity .2s;
-}}
-.detalhar-btn:hover{{opacity:.85}}
-
-/* ── FILTRO DE CENÁRIO (Ordem de Visitas) ── */
-.ov-filtro{{display:flex;gap:10px;align-items:center;margin-bottom:18px;flex-wrap:wrap}}
-.ov-filtro-label{{color:#8892a4;font-size:.8rem;text-transform:uppercase;letter-spacing:.06em}}
-.filtro-btn{{
-  background:#1e2535;color:#8892a4;border:1px solid #2a3244;border-radius:20px;
-  padding:7px 16px;font-size:.78rem;font-weight:600;cursor:pointer;transition:all .2s;
-}}
-.filtro-btn:hover{{color:#e8eaf0;border-color:#3a4258}}
-.filtro-btn.active{{background:linear-gradient(135deg,#c0392b,#e55a1f);color:#fff;border-color:transparent}}
-.modal-cenario-toggle{{display:flex;gap:8px;margin-bottom:14px}}
-
+{_RELATORIO_CSS}
 </style></head><body>
 
 <div id="modal-sem-atendimento" class="modal-overlay" onclick="fecharModalSemAtendimento(event)">
-  <div class="modal-box" onclick="event.stopPropagation()">
-    <button class="modal-close-btn" onclick="fecharModalSemAtendimento()">✕</button>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-sem-atendimento-titulo" onclick="event.stopPropagation()">
+    <button class="modal-close-btn" aria-label="Fechar" onclick="fecharModalSemAtendimento()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     <h3 id="modal-sem-atendimento-titulo">Clientes Sem Atendimento</h3>
     <div class="modal-sub">Não roteirizados — não entram na plotagem do mapa nem na contabilização de km/tempo.</div>
     <div id="modal-sem-atendimento-body"></div>
@@ -1387,28 +1514,37 @@ tr.row-sematend:hover td{{background:rgba(107,114,128,.16)}}
 </div>
 
 <div id="modal-detalhar-rota" class="modal-overlay" onclick="fecharModalDetalharRota(event)">
-  <div class="modal-box modal-wide" onclick="event.stopPropagation()">
-    <button class="modal-close-btn" onclick="fecharModalDetalharRota()">✕</button>
+  <div class="modal-box modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-detalhar-titulo" onclick="event.stopPropagation()">
+    <button class="modal-close-btn" aria-label="Fechar" onclick="fecharModalDetalharRota()"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
     <h3 id="modal-detalhar-titulo">Ordem de Visitas — Rota</h3>
     <div class="modal-sub">Visitas da rota selecionada, conforme a página Ordem de Visitas.</div>
-    <div class="modal-cenario-toggle">
-      <button class="filtro-btn active" onclick="filtrarCenarioModal('otim', this)">🟠 Otimizado</button>
-      <button class="filtro-btn" onclick="filtrarCenarioModal('atual', this)">🟡 Atual</button>
+    <div class="modal-cenario-toggle seg" role="group" aria-label="Cenário">
+      <button class="filtro-btn active" onclick="filtrarCenarioModal('otim', this)"><span class="cen-dot otim"></span>Otimizado</button>
+      <button class="filtro-btn" onclick="filtrarCenarioModal('atual', this)"><span class="cen-dot atual"></span>Atual</button>
     </div>
     <div id="modal-detalhar-body"></div>
   </div>
 </div>
 
-<nav class="nav">
-  <button class="nav-btn active" onclick="showPage('p1',this)">🚚 Análise de Rotas ({n})</button>
-  <button class="nav-btn"       onclick="showPage('p2',this)">📊 Comparativo de Cenários</button>
-  <button class="nav-btn"       onclick="showPage('p3',this)">📋 Ordem de Visitas</button>
+<nav class="nav" aria-label="Navegação principal">
+  <div class="nav-brand">
+    <div class="nav-logo"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="5" r="2.2"/><path d="M8.2 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.8"/></svg></div>
+    <div><div class="nav-brand-t">PoleWay</div><div class="nav-brand-s">Análise de Rotas</div></div>
+  </div>
+  <div class="nav-items">
+    <button class="nav-btn active" onclick="showPage('p1',this)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="5" r="2.2"/><path d="M8.2 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.8"/></svg><span>Análise de Rotas</span><span class="nav-count">{n}</span></button>
+    <button class="nav-btn"        onclick="showPage('p2',this)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>Comparativo</span></button>
+    <button class="nav-btn"        onclick="showPage('p3',this)"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></svg><span>Ordem de Visitas</span></button>
+  </div>
+  <div class="nav-foot">Equipe 318 · OSRM<br>Gerado em {data_geracao}</div>
 </nav>
+
+<main class="main">
 
 <!--  PÁGINA 1  -->
 <div id="p1" class="page active">
-<div class="hdr" style="text-align:center">
-  <h1 style="text-align:center">🚚 PoleWay · Análise de Rotas</h1>
+<div class="hdr">
+  <h1>PoleWay · Análise de Rotas</h1>
   <small>Equipe 318 em análise… &nbsp;·&nbsp; Gerado em {data_geracao} · OSRM · Visualização de Cenários por Rota</small>
 </div>
 <div class="kpis-g">
@@ -1425,7 +1561,7 @@ tr.row-sematend:hover td{{background:rgba(107,114,128,.16)}}
 <!--  PÁGINA 2  -->
 <div id="p2" class="page">
 <div class="hdr">
-  <h1>📊 Comparativo: Atual vs Otimizado</h1>
+  <h1>Comparativo: Atual vs Otimizado</h1>
   <small>Gerado em {data_geracao} · Comparativo de Cenários e ganhos por Otimização.</small>
 </div>
 
@@ -1449,7 +1585,7 @@ tr.row-sematend:hover td{{background:rgba(107,114,128,.16)}}
 </div>
 
 <div class="section-title">Detalhamento por Rota</div>
-<div style="overflow-x:auto">
+<div class="tbl-wrap">
 <table class="summary-table">
   <thead><tr>
     <th>Rota</th><th>Vendedor</th>
@@ -1461,35 +1597,35 @@ tr.row-sematend:hover td{{background:rgba(107,114,128,.16)}}
     <td colspan="2">TOTAL</td>
     <td>{total_km_pred_g:.1f}</td>
     <td>{total_km_otim_g:.1f}</td>
-    <td style="color:#2ecc71">{ganho_km_g:+.1f} km ({pct_km_g:.1f}%)</td>
+    <td>{ganho_km_g:+.1f} km ({pct_km_g:.1f}%)</td>
     <td>{minutos_para_hhmm(total_dl_pred_g)}</td>
     <td>{minutos_para_hhmm(total_dl_otim_g)}</td>
-    <td style="color:#2ecc71">{minutos_para_hhmm(ganho_dl_g)} ({pct_dl_g:.1f}%)</td>
+    <td>{minutos_para_hhmm(ganho_dl_g)} ({pct_dl_g:.1f}%)</td>
   </tr></tfoot>
 </table>
 </div>
 
-<p style="text-align:center;color:#3d4f6e;font-size:.75rem;margin-top:28px">
-  PoleWay · OSRM · {data_geracao}
-</p>
+<p class="foot">PoleWay · OSRM · {data_geracao}</p>
 </div>
 
 <!--  PÁGINA 3  -->
 <div id="p3" class="page">
 <div class="hdr">
-  <h1 id="p3-titulo">📋 Ordem de Visitas — Cenário Otimizado</h1>
+  <h1 id="p3-titulo">Ordem de Visitas — Cenário Otimizado</h1>
   <small>Sequência otimizada por Nearest Neighbor · Gerado em {data_geracao}</small>
 </div>
 <div class="ov-filtro">
-  <span class="ov-filtro-label">Cenário:</span>
-  <button class="filtro-btn active" onclick="filtrarCenarioOV('otim', this)">🟠 Otimizado</button>
-  <button class="filtro-btn" onclick="filtrarCenarioOV('atual', this)">🟡 Atual</button>
+  <span class="ov-filtro-label">Cenário</span>
+  <div class="seg" role="group" aria-label="Cenário">
+    <button class="filtro-btn active" onclick="filtrarCenarioOV('otim', this)"><span class="cen-dot otim"></span>Otimizado</button>
+    <button class="filtro-btn" onclick="filtrarCenarioOV('atual', this)"><span class="cen-dot atual"></span>Atual</button>
+  </div>
 </div>
 {rows_p3}
-<p style="text-align:center;color:#3d4f6e;font-size:.75rem;margin-top:28px">
-  PoleWay · OSRM · {data_geracao}
-</p>
+<p class="foot">PoleWay · OSRM · {data_geracao}</p>
 </div>
+
+</main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
@@ -1667,6 +1803,7 @@ function showPage(id, btn) {{
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(id).classList.add('active');
   btn.classList.add('active');
+  window.scrollTo({{ top: 0 }});
 }}
 
 // ── Filtro de Cenário na página "Ordem de Visitas" (Otimizado / Atual)
@@ -1678,8 +1815,8 @@ function filtrarCenarioOV(tipo, btn) {{
   var titulo = document.getElementById('p3-titulo');
   if (titulo) {{
     titulo.textContent = tipo === 'otim'
-      ? '📋 Ordem de Visitas — Cenário Otimizado'
-      : '📋 Ordem de Visitas — Cenário Atual';
+      ? 'Ordem de Visitas — Cenário Otimizado'
+      : 'Ordem de Visitas — Cenário Atual';
   }}
 }}
 
@@ -1731,8 +1868,8 @@ function abrirModalSemAtendimento(numero) {{
       return '<tr><td>' + (c.cod || '') + '</td><td>' + (c.nome || '') + '</td><td>' + (c.cidade || '') + '</td><td>' + tag + '</td></tr>';
     }}).join('');
     body.innerHTML =
-      '<table><thead><tr><th>Cód Cliente</th><th>Nome Fantasia</th><th>Cidade</th><th>Motivo</th></tr></thead>' +
-      '<tbody>' + linhas + '</tbody></table>';
+      '<div class="tbl-wrap"><table><thead><tr><th>Cód Cliente</th><th>Nome Fantasia</th><th>Cidade</th><th>Motivo</th></tr></thead>' +
+      '<tbody>' + linhas + '</tbody></table></div>';
   }}
   document.getElementById('modal-sem-atendimento').classList.add('open');
 }}
@@ -1740,6 +1877,14 @@ function abrirModalSemAtendimento(numero) {{
 function fecharModalSemAtendimento(e) {{
   document.getElementById('modal-sem-atendimento').classList.remove('open');
 }}
+
+// Fecha modais com a tecla Esc
+document.addEventListener('keydown', function(e) {{
+  if (e.key === 'Escape') {{
+    document.getElementById('modal-sem-atendimento').classList.remove('open');
+    document.getElementById('modal-detalhar-rota').classList.remove('open');
+  }}
+}});
 
 function exportarExcel(containerId, nomeArquivo) {{
   var container = document.getElementById(containerId);
